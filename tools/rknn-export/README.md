@@ -441,6 +441,33 @@ the coco or home set at the frame count shown.
 - The `-core` results of the first 13 builds (FP16 through `--opt-level
   0`) were decoded before #15's two-step unprojection. That differs only
   at the fourth decimal of a box coordinate; not re-measured.
+
+v9-s and v9-m 640, same images and simulator, 2026-11-28 (`RUNG=v9-s`,
+`RUNG=v9-m CLAMP_K=64`). No float16 op in any INT8 build; NPU ops as
+shown.
+
+| build | NPU ops | AP | AP50 | AP75 | core AP | recall / person |
+|---|---|---|---|---|---|---|
+| v9-s float ONNX | — | 46.56 | 62.79 | 50.76 | 44.13 | — |
+| v9-s FP16 | 317 | 46.57 | 62.79 | 50.77 | 44.13 | 0.997 / 0.991 |
+| v9-s normal, coco 200 | 317 | 37.70 | 53.14 | 40.71 | 36.12 | 0.474 / 0.580 |
+| v9-s clamp32 float ONNX | — | 46.56 | 62.79 | 50.76 | 44.13 | — |
+| v9-s clamp32, normal coco 200 | 320 | 46.18 | 62.34 | 50.37 | 43.81 | 0.877 / 0.938 |
+| v9-s clamp32, mmse coco 100 | 320 | 46.14 | 62.50 | 50.29 | 43.71 | 0.851 / 0.893 |
+| v9-m float ONNX | — | 51.14 | 67.72 | 55.72 | 48.42 | — |
+| v9-m FP16 | 247 | 51.13 | 67.72 | 55.67 | 48.42 | 1.000 / 1.000 |
+| v9-m normal, coco 200 | 247 | 50.82 | 67.45 | 55.61 | 48.17 | 0.858 / 0.956 |
+| v9-m clamp64 float ONNX | — | 51.14 | 67.72 | 55.72 | 48.42 | — |
+| v9-m clamp64, normal coco 200 | 250 | 50.82 | 67.45 | 55.58 | 48.16 | 0.877 / 0.956 |
+| v9-m clamp64, mmse coco 100 | 250 | 49.86 | 66.66 | 54.29 | 47.25 | 0.789 / 0.903 |
+
+- v9-s loses 8.9 AP to plain INT8, more than v9-t; the clamp at 32 leaves
+  it 0.39 below FP16. mmse over 100 frames adds nothing to normal over 200
+  here (v9-t gained 0.19), and build plus scoring takes four times as
+  long.
+- v9-m needs no clamp: plain INT8 is 0.31 below FP16, and the clamp at 64
+  scores the same. mmse costs it 1 AP.
+
 - `./build_rungs.sh mit` builds the t/s/m rungs into `work/rungs` with
   `MIT_ALGO`, `MIT_CALIB`, `MIT_CALIB_COUNT`.
 
