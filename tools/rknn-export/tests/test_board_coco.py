@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import sys
@@ -77,6 +78,8 @@ def test_frames_refuses_an_image_whose_annotated_size_is_not_its_own(tmp_path, m
 
 
 class Attr:
+    qnt_type, fl = 0, 0
+
     def __init__(self, name):
         self.name = name.encode()
 
@@ -88,12 +91,19 @@ class FakeModel:
     """Outputs in a scrambled order with sum* among them; each tensor carries its output index."""
     order = ["sum0", "cls2", "box0", "sum1", "cls0", "box2", "box1", "cls1", "sum2"]
 
-    def __init__(self, order=None):
+    def __init__(self, order=None, blob=b"model-a"):
+        self.blob = blob
         self.outs = [Attr(n) for n in (order or self.order)]
         self.h, self.w, self.runs = SIZE, SIZE, 0
 
     def set_input(self, x):
         self.x = x
+
+    def info(self):
+        return {"api": "api", "drv": "drv", "inputs": []}
+
+    def close(self):
+        pass
 
     def run(self):
         self.runs += 1
@@ -112,6 +122,10 @@ def write_frames(d, ids):
         np.save(d / f"{i:012d}.npy", np.full((1, 3, SIZE, SIZE), i, np.uint8))
 
 
+def fp_of(m, tmp_path, chunk):
+    return coco_acc.fingerprint(m.blob, str(tmp_path / "f"), chunk)
+
+
 def test_outputs_are_bound_by_name_and_sum_is_dropped():
     idx = coco_acc.select([a.d() for a in FakeModel().outs])
     assert list(idx) == list(coco_acc.NAMES) and idx["box0"] == 2 and idx["cls2"] == 1
@@ -126,21 +140,66 @@ def test_chunks_hold_the_six_outputs_by_image_and_a_rerun_resumes(tmp_path):
     (tmp_path / "f" / "manifest.json").write_text("{}")
     out = tmp_path / "o"
     m = FakeModel()
-    assert coco_acc.run(m, str(tmp_path / "f"), str(out), 2, load)[:2] == (3, 2)
-    assert sorted(os.listdir(out)) == ["0000.npz", "0001.npz"]
+    assert coco_acc.run(m, str(tmp_path / "f"), str(out), 2, load, fp_of(m, tmp_path, 2))[:2] == (3, 2)
+    assert sorted(os.listdir(out)) == ["0000.npz", "0001.npz", "config.json"]
     with np.load(out / "0000.npz") as z:
         assert sorted(z.files) == sorted(f"00000000000{i}_{n}" for i in (1, 2) for n in coco_acc.NAMES)
         assert z["000000000002_cls2"].dtype == np.float32
         assert z["000000000002_cls2"][0, 0] == 1 + 2 and z["000000000001_box1"][0, 0] == 6 + 1
     os.remove(out / "0001.npz")
     m = FakeModel()
-    n, ran, ms = coco_acc.run(m, str(tmp_path / "f"), str(out), 2, load)
+    n, ran, ms = coco_acc.run(m, str(tmp_path / "f"), str(out), 2, load, fp_of(m, tmp_path, 2))
     assert (n, ran, m.runs, len(ms)) == (3, 1, 1, 1)
     with np.load(out / "0001.npz") as z:
         assert sorted(z.files) == sorted(f"000000000003_{n}" for n in coco_acc.NAMES)
     assert not [f for f in os.listdir(out) if "tmp" in f]
+    with pytest.raises(SystemExit, match="other settings"):
+        coco_acc.run(FakeModel(), str(tmp_path / "f"), str(out), 3, load, fp_of(m, tmp_path, 3))
+    coco_acc.write_npz(str(out / "0001.npz"), {"000000000009_box0": np.zeros(1)})
     with pytest.raises(SystemExit, match="other frames"):
-        coco_acc.run(FakeModel(), str(tmp_path / "f"), str(out), 3, load)
+        coco_acc.run(FakeModel(), str(tmp_path / "f"), str(out), 2, load, fp_of(m, tmp_path, 2))
+    os.remove(out / "config.json")
+    with pytest.raises(SystemExit, match="no config.json"):
+        coco_acc.run(FakeModel(), str(tmp_path / "f"), str(out), 2, load, fp_of(m, tmp_path, 2))
+
+
+def test_a_resume_under_another_model_chunk_or_frames_is_refused(tmp_path):
+    write_frames(tmp_path / "f", (1, 2, 3))
+    out, f = str(tmp_path / "o"), str(tmp_path / "f")
+    a, b = FakeModel(blob=b"model-a"), FakeModel(blob=b"model-b")
+    coco_acc.run(a, f, out, 2, load, fp_of(a, tmp_path, 2))
+    os.remove(os.path.join(out, "0001.npz"))
+    with pytest.raises(SystemExit, match="model_sha256") as e:
+        coco_acc.run(b, f, out, 2, load, fp_of(b, tmp_path, 2))
+    assert hashlib.sha256(b"model-a").hexdigest() in str(e.value) and hashlib.sha256(b"model-b").hexdigest() in str(e.value)
+    assert b.runs == 0 and not os.path.exists(os.path.join(out, "0001.npz"))
+    np.save(os.path.join(f, "000000000004.npy"), np.full((1, 3, SIZE, SIZE), 4, np.uint8))
+    with pytest.raises(SystemExit, match="frames_sha256"):
+        coco_acc.run(a, f, out, 2, load, fp_of(a, tmp_path, 2))
+    os.remove(os.path.join(f, "000000000004.npy"))
+    a2 = FakeModel(blob=b"model-a")
+    assert coco_acc.run(a2, f, out, 2, load, fp_of(a2, tmp_path, 2))[:2] == (3, 1) and a2.runs == 1
+
+
+def test_main_pins_run_json_and_hashes_the_bytes_loaded(tmp_path, monkeypatch):
+    fake = type(sys)("rk")
+    fake.Model, fake.nhwc = lambda path: FakeModel(blob=open(path, "rb").read()), load
+    monkeypatch.setitem(sys.modules, "rk", fake)
+    write_frames(tmp_path / "f", (1, 2))
+    manifest = {"size": [SIZE, SIZE], "mode": "origin", "resample": "bilinear-cv2"}
+    (tmp_path / "f" / "manifest.json").write_text(json.dumps(manifest))
+    model = tmp_path / "m.rknn"
+    model.write_bytes(b"model-a")
+    out = tmp_path / "o"
+    rec = coco_acc.main([str(model), str(tmp_path / "f"), str(out), "--chunk", "1"])
+    assert json.load(open(out / "run.json")) == rec
+    assert rec["model"] == "m.rknn" and rec["model_sha256"] == hashlib.sha256(b"model-a").hexdigest()
+    assert rec["frames_manifest"] == manifest and rec["frames"] == 2 and rec["chunk"] == 1
+    assert sorted(o["name"] for o in rec["outputs"]) == sorted(coco_acc.NAMES)
+    model.write_bytes(b"model-b")
+    with pytest.raises(SystemExit, match="other settings"):
+        coco_acc.main([str(model), str(tmp_path / "f"), str(out), "--chunk", "1"])
+    assert json.load(open(out / "run.json")) == rec
 
 
 def test_a_frame_of_another_size_than_the_model_takes_is_refused(tmp_path):
@@ -148,7 +207,7 @@ def test_a_frame_of_another_size_than_the_model_takes_is_refused(tmp_path):
     m = FakeModel()
     m.h = 32
     with pytest.raises(SystemExit, match="takes"):
-        coco_acc.run(m, str(tmp_path / "f"), str(tmp_path / "o"), 2, load)
+        coco_acc.run(m, str(tmp_path / "f"), str(tmp_path / "o"), 2, load, fp_of(m, tmp_path, 2))
 
 
 def test_sim_detections_are_cut_to_the_board_images():
@@ -158,22 +217,22 @@ def test_sim_detections_are_cut_to_the_board_images():
 
 
 def test_agreement_matches_by_image_class_and_iou():
-    sim = dets([(1, 0, 0.90, 0, 0, 10, 10),     # board has it, score off by 0.05
-                (1, 0, 0.50, 20, 20, 30, 30),   # board's is at IoU 0.81: unmatched
-                (1, 1, 0.80, 0, 0, 10, 10),     # board has this box as class 2 only
-                (2, 0, 0.30, 0, 0, 10, 10),     # matched, off by 0.02
-                (2, 0, 0.10, 50, 50, 60, 60)],  # under the 0.25 cut
+    sim = dets([(1, 0, 0.80, 0, 0, 10, 10),     # two sim rows overlap the one board row; each is scored against it
+                (1, 0, 0.60, 0, 0, 10, 9.5),    # IoU 0.95: matched, off by 0.18
+                (1, 1, 0.26, 20, 20, 30, 30),   # board's twin scores 0.24: under the cut, so no match
+                (2, 5, 0.50, 0, 0, 10, 10),     # nothing on the board side
+                (2, 0, 0.10, 50, 50, 60, 60)],  # under the cut: not counted
                [1, 2])
-    board = dets([(1, 0, 0.85, 0, 0, 10, 10.1),
-                  (1, 0, 0.50, 20, 20, 29, 29),
-                  (1, 2, 0.80, 0, 0, 10, 10),
-                  (2, 0, 0.32, 0, 0, 10, 10)],
+    board = dets([(1, 0, 0.78, 0, 0, 10, 10),
+                  (1, 1, 0.24, 20, 20, 30, 30),
+                  (2, 3, 0.70, 0, 0, 10, 10),   # two board rows that match nothing
+                  (2, 3, 0.60, 40, 40, 50, 50)],
                  [1, 2])
     g = board_coco.agreement(board, sim)
-    assert (g["n_sim"], g["n_board"]) == (4, 4)
-    assert g["sim_matched"] == 0.5 and g["board_matched"] == 0.5
-    assert g["score_diff_median"] == pytest.approx(0.035, abs=1e-4)
-    assert g["score_diff_max"] == pytest.approx(0.05, abs=1e-4)
+    assert (g["n_sim"], g["n_board"]) == (4, 3)
+    assert g["sim_matched"] == 0.5 and g["board_matched"] == pytest.approx(1 / 3, abs=1e-4)
+    assert g["score_diff_median"] == pytest.approx(0.10, abs=1e-4)
+    assert g["score_diff_max"] == pytest.approx(0.18, abs=1e-4)
 
 
 IDS, SRC = (3, 5, 9, 11), (128, 64)
@@ -244,3 +303,65 @@ def test_board_images_the_simulator_did_not_run_are_refused(scoring):
     (board / "run.json").write_text(json.dumps({**run, "frames": 4}))
     with pytest.raises(SystemExit, match="not run by the simulator"):
         board_coco.main(["score", str(board), "--sim", stem, "--workers", "1"])
+
+
+def refused(board, stem, match):
+    with pytest.raises(SystemExit, match=match):
+        board_coco.main(["score", str(board), "--sim", stem, "--workers", "1"])
+    assert not (board / "board.json").exists()
+
+
+def test_run_json_frame_count_must_match_the_chunks(scoring):
+    board, stem, run = scoring
+    (board / "run.json").write_text(json.dumps({**run, "frames": 5}))
+    refused(board, stem, "counts 5 frames, the chunks hold 3")
+
+
+def test_an_image_in_two_chunks_is_refused(scoring):
+    board, stem, run = scoring
+    coco_acc.write_npz(str(board / "0002.npz"), {f"{3:012d}_{n}": t for n, t in zip(coco_acc.NAMES, tensors(True))})
+    (board / "run.json").write_text(json.dumps({**run, "frames": 4}))
+    refused(board, stem, "more than one chunk")
+
+
+@pytest.mark.parametrize("field,value", [("size", [SIZE, 32]), ("mode", "stretch"), ("resample", "nearest")])
+def test_frames_prepared_otherwise_than_the_simulator_ran_are_refused(scoring, field, value):
+    board, stem, run = scoring
+    fm = {**run["frames_manifest"], field: value}
+    (board / "run.json").write_text(json.dumps({**run, "frames_manifest": fm}))
+    refused(board, stem, "frames were prepared at")
+
+
+@pytest.mark.parametrize("fm", [None, {}])
+def test_a_run_without_a_frames_manifest_is_refused(scoring, fm):
+    board, stem, run = scoring
+    (board / "run.json").write_text(json.dumps({**run, "frames_manifest": fm}))
+    refused(board, stem, "manifest.json")
+
+
+def test_a_chunk_image_missing_an_output_is_refused(scoring):
+    board, stem, _run = scoring
+    t = {f"{9:012d}_{n}": x for n, x in zip(coco_acc.NAMES, tensors(True)) if n != "cls2"}
+    coco_acc.write_npz(str(board / "0001.npz"), t)
+    refused(board, stem, "has outputs")
+
+
+def test_two_missing_build_hashes_are_not_one_build(scoring):
+    board, stem, run = scoring
+    meta = json.load(open(stem + ".meta.json"))
+    for tail in ("", "-core"):
+        json.dump({**meta, "build": {"name": "b"}}, open(stem + tail + ".meta.json", "w"))
+    (board / "run.json").write_text(json.dumps({k: v for k, v in run.items() if k != "model_sha256"}))
+    refused(board, stem, "allow-other-build")
+    rec = board_coco.main(["score", str(board), "--sim", stem, "--workers", "1", "--allow-other-build"])
+    assert rec["same_build"] is False
+
+
+def test_board_json_records_every_build_the_simulator_result_spans(scoring):
+    board, stem, _run = scoring
+    meta = json.load(open(stem + ".meta.json"))
+    for tail in ("", "-core"):
+        json.dump({**meta, "rknn_sha256s": ["abc", "def"]}, open(stem + tail + ".meta.json", "w"))
+    rec = board_coco.main(["score", str(board), "--sim", stem, "--workers", "1"])
+    assert rec["sim"]["rknn_sha256s"] == ["abc", "def"]
+    assert json.load(open(board / "board.json"))["sim"]["rknn_sha256s"] == ["abc", "def"]

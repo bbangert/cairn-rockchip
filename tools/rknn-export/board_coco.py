@@ -109,8 +109,9 @@ def _matched(a, b, conf, iou):
 
 
 def agreement(board, sim, conf=CONF, iou=MATCH_IOU):
-    """A match is a detection of the same image and class on the other side at IoU >= iou; score differences are
-    taken over the simulator's matched detections, each against its best-overlapping board one."""
+    """Both sides are cut at score >= conf first: n_* count what is left, and a detection whose twin scores under
+    the cut has no match. A match is a detection of the same image and class on the other side at IoU >= iou; score
+    differences are taken over the simulator's matched detections, each against its best-overlapping board one."""
     s_hit, s_diff = _matched(sim, board, conf, iou)
     b_hit, _ = _matched(board, sim, conf, iou)
     d = s_diff[s_hit]
@@ -123,7 +124,8 @@ def agreement(board, sim, conf=CONF, iou=MATCH_IOU):
 
 def check_runs(run, meta, sim_images, ids, allow_other_build):
     want = (meta.get("build") or {}).get("rknn_sha256")
-    if run.get("model_sha256") != want and not allow_other_build:
+    same = want is not None and run.get("model_sha256") == want  # two missing hashes are not one build
+    if not same and not allow_other_build:
         sys.exit(f"the board ran {run.get('model')} ({str(run.get('model_sha256'))[:12]}), the simulator scored "
                  f"build {str(want)[:12]}; pass --allow-other-build to compare them anyway")
     if run.get("frames") is not None and run["frames"] != len(ids):
@@ -134,11 +136,14 @@ def check_runs(run, meta, sim_images, ids, allow_other_build):
     if extra:
         sys.exit(f"{len(extra)} board images were not run by the simulator, e.g. {extra[:3]}")
     fm = run.get("frames_manifest")
-    if fm and (tuple(fm["size"]) != coco_run._wh(meta["size"]) or fm["mode"] != meta["mode"]
+    if not fm:
+        sys.exit("run.json has no frames manifest: copy manifest.json from `frames` into the frames directory "
+                 "before board/coco_acc.py, so the preparation can be checked")
+    if (tuple(fm["size"]) != coco_run._wh(meta["size"]) or fm["mode"] != meta["mode"]
                or fm["resample"] != meta["resample"]):
         sys.exit(f"frames were prepared at {fm['size']} {fm['mode']} {fm['resample']}, the simulator ran "
                  f"{meta['size']} {meta['mode']} {meta['resample']}")
-    return want == run.get("model_sha256")
+    return same
 
 
 def decode_board(paths, ann, size, logits, workers):
@@ -182,9 +187,8 @@ def _ap(r):
 
 def score(board_dir, stem, out_dir, workers, allow_other_build):
     st = {r: stem + ("" if r == "reference" else f"-{r}") for r in RULES}
-    metas = {r: json.load(open(s + ".meta.json")) for r, s in st.items()}
     sims = {r: score_coco.load_detections(s + ".npz") for r, s in st.items()}
-    meta = metas["reference"]
+    meta = json.load(open(st["reference"] + ".meta.json"))
     run = json.load(open(os.path.join(board_dir, "run.json")))
     paths = board_chunks(board_dir)
     ids = board_ids(paths)
@@ -196,14 +200,16 @@ def score(board_dir, stem, out_dir, workers, allow_other_build):
     os.makedirs(out_dir, exist_ok=True)
     rec = {"subset": {"n_images": len(ids), "first_id": min(ids), "last_id": max(ids)},
            "sim": {"stem": os.path.basename(stem), "build": (meta.get("build") or {}).get("name"),
-                   "rknn_sha256": (meta.get("build") or {}).get("rknn_sha256")},
+                   "rknn_sha256": (meta.get("build") or {}).get("rknn_sha256"),
+                   # a resumed simulator run can span rebuilds; more than one entry makes same_build weaker
+                   "rknn_sha256s": meta.get("rknn_sha256s")},
            "same_build": same, "board_run": run, "rules": {}}
     for r in RULES:
         tail = "" if r == "reference" else f"-{r}"
         bp, sp = os.path.join(out_dir, f"board{tail}.npz"), os.path.join(out_dir, f"sim{tail}.npz")
         score_coco.save_detections(bp, *boards[r])
         score_coco.save_detections(sp, *subset(sims[r], ids))
-        # scored as reloaded: the simulator's were, and the save rounds boxes to float32
+        # scored as reloaded: the simulator's were, and the save rounds boxes to float32; agreement cuts both at CONF
         b, s = score_coco.load_detections(bp), score_coco.load_detections(sp)
         rec["rules"][r] = {"board": _ap(score_coco.evaluate(sim_coco.ANN, b)),
                            "sim": _ap(score_coco.evaluate(sim_coco.ANN, s)), "agreement": agreement(b, s)}

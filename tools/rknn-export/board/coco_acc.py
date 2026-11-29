@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Board side of board_coco.py: the frames it wrote, through the NPU, outputs fetched as float as the shipping
 host fetches them. Only box0..2 and cls0..2 are kept, bound by output name (the model also has sum*). Chunks of
---chunk frames land in OUT_DIR as NNNN.npz, keys IMAGEID_NAME; a rerun skips the chunks already there. run.json,
-written last, records the model, the runtime and the outputs. Prints one JSON line. stdlib + numpy + rk.py.
+--chunk frames land in OUT_DIR as NNNN.npz, keys IMAGEID_NAME; a rerun skips the chunks already there, and
+refuses an OUT_DIR started under another model, --chunk or frames (config.json, written before the first chunk).
+run.json, written last, records the model, the runtime and the outputs. Prints one JSON line.
+stdlib + numpy + rk.py.
 usage: coco_acc.py MODEL.rknn FRAMES_DIR OUT_DIR [--chunk 25]
 """
-import argparse, hashlib, json, os, sys, time
+import argparse, glob, hashlib, json, os, sys, time
 
 import numpy as np
 
@@ -57,13 +59,44 @@ def run_chunk(m, frames_dir, files, idx, load):
     return out, ms
 
 
-def run(m, frames_dir, out_dir, chunk, load):
+def fingerprint(blob, frames_dir, chunk):
+    """What the chunks depend on; a resume under anything else would mix two models (or framings) in one run."""
+    names = hashlib.sha256("\n".join(frames(frames_dir)).encode()).hexdigest()
+    manifest = os.path.join(frames_dir, "manifest.json")
+    return {"model_sha256": hashlib.sha256(blob).hexdigest(), "chunk": chunk, "frames_sha256": names,
+            "frames_manifest": json.load(open(manifest)) if os.path.exists(manifest) else None}
+
+
+def check_marker(out_dir, fp):
+    marker = os.path.join(out_dir, "config.json")
+    if os.path.exists(marker):
+        with open(marker) as f:
+            old = json.load(f)
+        if old != fp:
+            diff = {k: (old.get(k), fp.get(k)) for k in sorted(set(old) | set(fp)) if old.get(k) != fp.get(k)}
+            raise SystemExit(f"{out_dir} was started under other settings (recorded, now): {diff}; "
+                             "remove OUT_DIR to start over")
+    elif glob.glob(os.path.join(out_dir, "[0-9]*.npz")):
+        raise SystemExit(f"{out_dir} holds chunks but no config.json to say which model made them; "
+                         "remove OUT_DIR to start over")
+    else:
+        write_json(marker, fp)
+
+
+def write_json(path, obj):
+    with open(path + ".tmp", "w") as f:
+        json.dump(obj, f, indent=1)
+    os.replace(path + ".tmp", path)
+
+
+def run(m, frames_dir, out_dir, chunk, load, fp):
     """-> (frame count, chunks run now, run ms of the frames run now)."""
     idx = select([a.d() for a in m.outs])
     files = frames(frames_dir)
     if not files:
         raise SystemExit(f"{frames_dir}: no .npy frames")
     os.makedirs(out_dir, exist_ok=True)
+    check_marker(out_dir, fp)
     ran, ms = 0, []
     for k, part in enumerate(chunks(files, chunk)):
         path = os.path.join(out_dir, f"{k:04d}.npz")
@@ -78,14 +111,6 @@ def run(m, frames_dir, out_dir, chunk, load):
         write_npz(path, out)
         ran, ms = ran + 1, ms + t
     return len(files), ran, ms
-
-
-def sha256(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for b in iter(lambda: f.read(1 << 20), b""):
-            h.update(b)
-    return h.hexdigest()
 
 
 def main(argv=None):
@@ -103,20 +128,17 @@ def main(argv=None):
     m = rk.Model(a.model)
     try:
         info = m.info()
-        n, ran, ms = run(m, a.frames, a.out, a.chunk, rk.nhwc)
+        fp = fingerprint(m.blob, a.frames, a.chunk)  # the bytes loaded, not the path as it is after the run
+        n, ran, ms = run(m, a.frames, a.out, a.chunk, rk.nhwc, fp)
         outs = [{**o.d(), "qnt_type": o.qnt_type, "fl": o.fl} for o in m.outs if o.name.decode() in NAMES]
     finally:
         m.close()
-    manifest = os.path.join(a.frames, "manifest.json")
-    rec = {"model": os.path.basename(a.model), "model_sha256": sha256(a.model), "api": info["api"], "drv": info["drv"],
+    rec = {"model": os.path.basename(a.model), "model_sha256": fp["model_sha256"], "api": info["api"], "drv": info["drv"],
            "inputs": info["inputs"], "outputs": outs, "frames": n, "chunk": a.chunk,
-           "frames_manifest": json.load(open(manifest)) if os.path.exists(manifest) else None,
+           "frames_manifest": fp["frames_manifest"],
            # informational: rknn_run alone, over the frames this invocation ran
            "run_ms_p50": round(float(np.percentile(ms, 50)), 2) if ms else None, "run_ms_n": len(ms)}
-    path = os.path.join(a.out, "run.json")
-    with open(path + ".tmp", "w") as f:
-        json.dump(rec, f, indent=1)
-    os.replace(path + ".tmp", path)
+    write_json(os.path.join(a.out, "run.json"), rec)
     print(json.dumps({"model": rec["model"], "frames": n, "chunks_run": ran, "run_ms_p50": rec["run_ms_p50"],
                       "out": a.out}), flush=True)
     return rec

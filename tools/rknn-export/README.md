@@ -473,15 +473,16 @@ shown.
 
 **On the board.** `board_coco.py frames` writes the first val2017 images as
 the scorer letterboxes them; `board/coco_acc.py` runs them through librknnrt
-on the board, fetching `box*` and `cls*` as float; `board_coco.py score`
+on the board, fetching every output as float and keeping `box*` and `cls*`; `board_coco.py score`
 decodes those with the code that scored the simulator and sets the two
 side by side. A board run of another `.rknn` than the simulator's build is
-refused.
+refused unless `--allow-other-build`; so is a rerun into the same output
+directory with another `.rknn`.
 
 The three 640 rungs on the Green (librknnrt 2.3.2), first 500 val2017
 images, 2026-11-28. AP is board / simulator on those images. "matched" is
 the share of one side's detections at score 0.25 or over that the other
-side has, same image and class, at IoU 0.9 or over: simulator in board /
+side has at score 0.25 or over too, same image and class, at IoU 0.9 or over: simulator in board /
 board in simulator.
 
 | build | rules | AP | AP50 | AP75 | matched | score shift, median / max |
