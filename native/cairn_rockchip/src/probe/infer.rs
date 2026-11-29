@@ -4,13 +4,18 @@
 //! a dup of its fd wrapped once per slot with `rknn_create_mem_from_fd`;
 //! `mem` blits into buffers `rknn_create_mem` allocated and binds those.
 //! Outputs come back as the backend fetches them: from its output mems, synced
-//! from the device, for a model whose outputs are all 4-D int8, else through
-//! `rknn_outputs_get`. One geometry per run.
+//! from the device, for a model whose outputs are all 4-D NCHW int8, else
+//! through `rknn_outputs_get`; `--outputs float` asks for the latter whatever
+//! the model, and the line's `output_path` says which ran. One geometry per
+//! run.
 //!
 //! Per sample, each on the wall clock: `blit_ms` the lease and the blit;
 //! `input_ms` the hand-over (`copy`: the read and `rknn_inputs_set`; `fd` and
 //! `mem`: `--sync` and `rknn_set_io_mem`); `run_ms` `rknn_run`; `output_ms`
-//! that fetch. `cpu_ms` is the calling thread's CPU time across the four;
+//! that fetch, which is the syncs on the int8 path and `rknn_outputs_get`
+//! with its dequantization on the float one, so not comparable across
+//! paths (the int8 path dequantizes later, untimed, for the hashes). `cpu_ms`
+//! is the calling thread's CPU time across the four;
 //! `proc_cpu_ms` the whole process's over the same span, the runtime's and
 //! MPP's threads included. Then, untimed, the hashes: `out_*` FNV-1a 64 over
 //! every output's f32 bytes in the model's order (int8 outputs as the backend
@@ -45,9 +50,11 @@ use crate::dma::{DmaBuf, DmaHeap, SYSTEM_HEAP};
 use crate::mpp::Frame;
 use crate::pool::Allocator;
 use crate::rga::{ChannelOrder, Plan, Rga, Slot, SlotAllocator};
-use crate::rknn::{sys, ContextMode, Contexts, DestroyOrder, InputMem, MemSync, RknnBackend};
+use crate::rknn::{
+    sys, ContextMode, Contexts, DestroyOrder, InputMem, MemSync, OutputPath, RknnBackend,
+};
 
-pub(super) const FLAGS: [&str; 9] = [
+pub(super) const FLAGS: [&str; 10] = [
     "--infer",
     "--input",
     "--sync",
@@ -57,6 +64,7 @@ pub(super) const FLAGS: [&str; 9] = [
     "--contexts",
     "--context-mode",
     "--destroy-order",
+    "--outputs",
 ];
 const MAX_SLOTS: usize = 4;
 /// `out_marks` gets the running `out_hash` every this many samples, at most
@@ -90,6 +98,7 @@ const SYNCS: [(&str, SyncMode); 4] = [
     ("from-device", SyncMode::Rknn(MemSync::FromDevice)),
 ];
 const ORDERS: [(&str, ChannelOrder); 2] = [("rgb", ChannelOrder::Rgb), ("bgr", ChannelOrder::Bgr)];
+const OUTPUTS: [(&str, OutputPath); 2] = [("auto", OutputPath::Auto), ("float", OutputPath::Float)];
 
 /// `value`'s entry in `table`, or a refusal naming the table's.
 fn pick<T: Copy>(flag: &str, value: &str, table: &[(&str, T)]) -> Result<T, String> {
@@ -114,6 +123,7 @@ pub struct Infer {
     pub samples: u64,
     pub contexts: usize,
     pub mode: ContextMode,
+    pub outputs: OutputPath,
 }
 
 /// [`FLAGS`] as given, the last of a repeated one winning.
@@ -138,6 +148,7 @@ pub(super) fn resolve(
         return Err("--sync needs --input fd or mem: copy reads under the dma-buf sync".into());
     }
     let order = pick("--order", given("--order").unwrap_or("rgb"), &ORDERS)?;
+    let outputs = pick("--outputs", given("--outputs").unwrap_or("auto"), &OUTPUTS)?;
     let slots = given("--slots").map_or(Ok(2), |v| super::number("--slots", v))?;
     if !(1..=MAX_SLOTS).contains(&slots) {
         return Err(format!("--slots is 1 to {MAX_SLOTS}"));
@@ -179,6 +190,7 @@ pub(super) fn resolve(
         samples,
         contexts,
         mode,
+        outputs,
     }))
 }
 
@@ -317,6 +329,8 @@ pub(super) struct Inferer {
     infer: Infer,
     native: sys::TensorAttr,
     outputs: Vec<String>,
+    /// [`RknnBackend::output_path`] of the first context.
+    path: &'static str,
     frames: u64,
     /// `copy`'s bytes, reused.
     bytes: Vec<u8>,
@@ -337,7 +351,7 @@ impl Inferer {
         // All here, none on `--contexts`' workers: a `with_runtime` path
         // lives in the opening thread's local, which a worker's open would
         // not see, and `rss` needs them all open before the run.
-        let mut contexts = Contexts::open(&infer.model, infer.contexts, infer.mode)?;
+        let mut contexts = Contexts::open(&infer.model, infer.contexts, infer.mode, infer.outputs)?;
         let rss = [before, contexts::rss_kb()];
         let backend = contexts.first();
         let io = backend.io();
@@ -348,6 +362,7 @@ impl Inferer {
             bail!("--scale {} is not the model's input {size}", scale.size);
         }
         let outputs = io.outputs.iter().map(|d| d.name.clone()).collect();
+        let path = backend.output_path();
         let native = backend.native_input()?;
         Ok(Self {
             contexts,
@@ -360,6 +375,7 @@ impl Inferer {
             infer: infer.clone(),
             native,
             outputs,
+            path,
             frames: 0,
             bytes: Vec::new(),
             s: Samples::default(),
@@ -530,6 +546,7 @@ impl Inferer {
             mode: self.infer.mode,
             samples: self.infer.samples,
             outputs: &self.outputs,
+            path: self.path,
             rss: self.rss,
         };
         run.run(self.contexts.all(), self.scale.size, &bytes)
@@ -553,7 +570,7 @@ impl Inferer {
             "event": "infer",
             "input": name(&INPUTS, self.infer.input), "sync": name(&SYNCS, self.infer.sync),
             "order": name(&ORDERS, self.infer.order),
-            "slots": self.infer.slots,
+            "slots": self.infer.slots, "output_path": self.path,
             "model": {
                 "size": [self.scale.size.w, self.scale.size.h],
                 "native_type": sys::type_name(n.type_), "w_stride": n.w_stride,

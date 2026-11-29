@@ -67,11 +67,19 @@ cause. The add-on sets `devicetree: true` for it.
   Importing the scaler's dma-buf instead (`rknn_set_io_mem`) gave
   bit-identical outputs over 200 frames and needed no sync, but saved about
   1 ms a sample, some 2 %, so the shipped chain does not use it. Output comes
-  back as floats from `rknn_outputs_get`, unless every output is 4-D INT8
-  under affine quantization (a split head): then the backend binds an output
-  mem per output under an NCHW INT8 attr, syncs each from the device after
-  the run, and lends the codes to core's int8 split decode. Their native
-  layout is NC1HWC2, which the NCHW attr has the runtime convert. yolox's 3-D
+  back as floats from `rknn_outputs_get`, unless every output is reported
+  4-D NCHW INT8 under affine quantization (a split head): then the backend
+  binds an output mem per output under that attr, syncs each from the device
+  after the run, and lends the codes to core's int8 split decode (the
+  probe's `--outputs float` forces the float fetch, for comparison). The
+  native layout is NC1HWC2, and the conversion to NCHW lands inside
+  `rknn_run`: in the P4-T4 spike its p50 with bound NCHW mems against the
+  float fetch was 44.06 against 43.47 ms for v9-t, 85.52 against 84.97 for
+  v9-s and 197.0 against 196.3 for v9-m. The spike bound an input mem too;
+  the backend's pairing, `rknn_inputs_set` beside bound output mems, has not
+  run on the board yet. `yolov8split` and `yolo26split`, whose INT8
+  artifacts are such heads, take this path as well; their `:proven` verdicts
+  were measured through the float fetch, before it existed. yolox's 3-D
   output, read natively, came back at cosine 0.05 under every layout tried
   ([`tools/rknn-export/README.md`](../tools/rknn-export/README.md)).
 - Per-board reality:

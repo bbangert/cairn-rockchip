@@ -28,7 +28,7 @@ const USAGE: &str = "usage: cairn-rockchip-probe --rk-probe <annexb-file> \
 [--skip-aus N] [--hold-after N] [--streams N] [--fps F] \
 [--scale WxH [--resize letterbox|stretch] [--pad N] [--every N] [--dump PATH] \
 [--infer MODEL.rknn [--input copy|fd|mem] [--sync none|dmabuf|to-device|from-device] \
-[--order rgb|bgr] [--slots N] [--samples N] \
+[--order rgb|bgr] [--slots N] [--samples N] [--outputs auto|float] \
 [--contexts N [--context-mode load|dup [--destroy-order dup-first|parent-first]]]]]";
 
 /// Output is at most 34 lines whatever the input: the open line, up to
@@ -430,7 +430,7 @@ fn probe(args: &Args) -> Result<()> {
 mod tests {
     use super::*;
     use crate::rga::ChannelOrder;
-    use crate::rknn::{ContextMode, DestroyOrder, MemSync};
+    use crate::rknn::{ContextMode, DestroyOrder, MemSync, OutputPath};
     use cairn_detect::infer::{InputSize, ResizePolicy};
 
     /// A NAL with a 4-byte start code: header byte, then payload.
@@ -539,6 +539,7 @@ mod tests {
             samples: 200,
             contexts: 1,
             mode: ContextMode::Load,
+            outputs: OutputPath::Auto,
         };
         assert_eq!(infer("--infer m"), Ok(Some(defaults.clone())));
         assert_eq!(infer(""), Ok(None));
@@ -552,8 +553,11 @@ mod tests {
             samples: 50,
             contexts: 1,
             mode: ContextMode::Load,
+            outputs: OutputPath::Auto,
         };
         assert_eq!(infer(given), Ok(Some(expected)));
+        let float = infer("--infer m --outputs float").unwrap().unwrap();
+        assert_eq!(float.outputs, OutputPath::Float);
         let mem = infer("--infer m --input mem --sync dmabuf")
             .unwrap()
             .unwrap();
@@ -578,6 +582,7 @@ mod tests {
             ("--infer m --input copy --sync to-device", sync),
             ("--infer m --sync from-device", sync),
             ("--infer m --order rgba", "is not one of rgb, bgr"),
+            ("--infer m --outputs int8", "is not one of auto, float"),
             ("--infer m --slots 0", "--slots is 1 to 4"),
             ("--infer m --slots 5", "--slots is 1 to 4"),
             ("--infer m --samples 0", "--samples counts from 1"),

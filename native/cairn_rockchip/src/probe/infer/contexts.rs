@@ -7,6 +7,8 @@
 //! `rknn_run` and the outputs' fetch (`rknn_outputs_get` and the release, or
 //! the output mems' sync). `ctx_total`'s `out` is
 //! context 0's hash, and a context's `agree` whether its own matches it.
+//! Every context runs the same bytes, so `agree` cannot tell contexts that
+//! share their output bindings from contexts that do not.
 //!
 //! `ctx` per thread and `ctx_solo` for the baseline: `n` passes, `pps` them
 //! over its own span, `p50`/`p95` of `rknn_run` in ms. In `ctx_total`:
@@ -15,7 +17,8 @@
 //! contexts give no more passes than one, up to N if they scale fully. A
 //! thread's own span cannot tell those apart: one blocked in `rknn_run`
 //! while another context holds the NPU is as busy as one running. `ctx_rss`
-//! is `VmRSS` before the contexts opened, after, and after the run.
+//! is `VmRSS` before the contexts opened, after, and after the run, and its
+//! `path` [`RknnBackend::output_path`].
 //!
 //! The lines are printed as soon as the run ends, before any context is
 //! destroyed: a destroy order the runtime does not survive must not take the
@@ -123,6 +126,8 @@ pub(super) struct Run<'a> {
     pub(super) mode: ContextMode,
     pub(super) samples: u64,
     pub(super) outputs: &'a [String],
+    /// [`RknnBackend::output_path`], the same for every context.
+    pub(super) path: &'static str,
     /// `VmRSS` before the contexts opened and after.
     pub(super) rss: [Option<u64>; 2],
 }
@@ -252,6 +257,7 @@ impl Run<'_> {
         let [before, open] = self.rss;
         lines.push(json!({
             "event": "ctx_rss", "start_kb": before, "open_kb": open, "end_kb": rss_end,
+            "path": self.path,
         }));
         lines
     }
@@ -275,6 +281,7 @@ mod tests {
             mode: ContextMode::Dup(DestroyOrder::ParentFirst),
             samples: 1_000_000,
             outputs: &[],
+            path: "float",
             rss: [Some(99_999_999), Some(99_999_999)],
         };
         // One fast (100 000 passes/s), the rest slow and long; the solo run
@@ -301,6 +308,7 @@ mod tests {
             mode: ContextMode::Load,
             samples: 4,
             outputs: &[],
+            path: "float",
             rss: [None, None],
         };
         let mut other = worker(1, 4);
@@ -347,6 +355,7 @@ mod tests {
             mode,
             samples,
             outputs: &["output".to_string()],
+            path: "float",
             rss: [None, None],
         };
         let size = InputSize { w: 6, h: 4 };

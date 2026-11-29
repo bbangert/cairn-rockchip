@@ -523,9 +523,9 @@ calibration.
 
 - The fetch here was `rknn_outputs_get` handing the head's tensors over as
   float: 3.5 to 10.5 ms a pass where YOLOX takes under 1. The backend now
-  reads a split head from output mems as int8 instead (`zc.py` below), which
-  this table does not measure. The decode after the fetch is not in these
-  numbers, and neither is in the three-context column.
+  reads a split head from output mems as int8 instead (`docs/npu-rknn.md`),
+  which this table does not measure. The decode after the fetch is not in
+  these numbers, and neither is in the three-context column.
 - v9-s 640 costs the NPU what yolox_s 640 does, v9-t 640 half of it, v9-m
   2.4 times.
 

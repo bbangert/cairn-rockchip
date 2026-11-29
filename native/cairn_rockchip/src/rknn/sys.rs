@@ -8,8 +8,8 @@
 //! probe's `--infer` is its one caller here, and ran it on the board.
 //! [`MEM_SYNC_FROM_DEVICE`] on an output mem, and the NCHW INT8 output attr
 //! the backend binds one with, are what the P4-T4 spike (`v9fetch`) ran on
-//! the board; [`TENSOR_QNT_AFFINE_ASYMMETRIC`] is from Rockchip's 2.3.2
-//! header, which the spike read.
+//! the board, beside a bound input mem; the backend's own pairing, with
+//! `rknn_inputs_set`, has not run there yet.
 //!
 //! `rknn_dup_context`'s prototype is from Rockchip's public API description;
 //! the probe's `--context-mode dup` ran it on the board (librknnrt 2.3.2),
@@ -40,7 +40,10 @@ pub const TENSOR_UINT8: c_int = 3;
 pub const TENSOR_NCHW: c_int = 0;
 pub const TENSOR_NHWC: c_int = 1;
 
-/// `rknn_tensor_attr.qnt_type` for a per-tensor zero point and scale.
+/// `rknn_tensor_attr.qnt_type` for a per-tensor zero point and scale:
+/// `RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC`, third in the 2.3.2 header's enum, and
+/// what librknnrt 2.3.2 reported (`qnt=2`) for every output of the YOLOv9
+/// split heads on the board.
 pub const TENSOR_QNT_AFFINE_ASYMMETRIC: c_int = 2;
 
 pub const QUERY_IN_OUT_NUM: c_int = 0;
