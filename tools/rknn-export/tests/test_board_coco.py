@@ -181,6 +181,20 @@ def test_a_resume_under_another_model_chunk_or_frames_is_refused(tmp_path):
     assert coco_acc.run(a2, f, out, 2, load, fp_of(a2, tmp_path, 2))[:2] == (3, 1) and a2.runs == 1
 
 
+def test_a_frame_replaced_under_the_same_name_refuses_the_resume(tmp_path):
+    write_frames(tmp_path / "f", (1, 2, 3))
+    out, f = str(tmp_path / "o"), str(tmp_path / "f")
+    a = FakeModel()
+    before = fp_of(a, tmp_path, 2)
+    coco_acc.run(a, f, out, 2, load, before)
+    os.remove(os.path.join(out, "0001.npz"))
+    np.save(os.path.join(f, "000000000002.npy"), np.full((1, 3, SIZE, SIZE), 99, np.uint8))
+    after = fp_of(a, tmp_path, 2)
+    assert after["frames_sha256"] != before["frames_sha256"]
+    with pytest.raises(SystemExit, match="frames_sha256"):
+        coco_acc.check_marker(out, after)
+
+
 def test_main_pins_run_json_and_hashes_the_bytes_loaded(tmp_path, monkeypatch):
     fake = type(sys)("rk")
     fake.Model, fake.nhwc = lambda path: FakeModel(blob=open(path, "rb").read()), load
@@ -266,7 +280,8 @@ def scoring(tmp_path, monkeypatch):
         coco_acc.write_npz(str(board / f"{k:04d}.npz"), {f"{i:012d}_{n}": t for i in ids
                                                          for n, t in zip(coco_acc.NAMES, tensors(hit=i != 5))})
     run = {"model": "b.rknn", "model_sha256": "abc", "frames": 3,
-           "frames_manifest": {"size": [SIZE, SIZE], "mode": "origin", "resample": "bilinear-cv2"}}
+           "frames_manifest": {"size": [SIZE, SIZE], "mode": "origin", "resample": "bilinear-cv2",
+                                "pad": coco_run.PAD}}
     (board / "run.json").write_text(json.dumps(run))
     return board, stem, run
 
@@ -330,6 +345,44 @@ def test_frames_prepared_otherwise_than_the_simulator_ran_are_refused(scoring, f
     fm = {**run["frames_manifest"], field: value}
     (board / "run.json").write_text(json.dumps({**run, "frames_manifest": fm}))
     refused(board, stem, "frames were prepared at")
+
+
+def test_frames_padded_otherwise_than_the_simulator_pads_are_refused(scoring):
+    board, stem, run = scoring
+    fm = {**run["frames_manifest"], "pad": coco_run.PAD + 1}
+    (board / "run.json").write_text(json.dumps({**run, "frames_manifest": fm}))
+    refused(board, stem, f"padded with {coco_run.PAD + 1}, the simulator pads with {coco_run.PAD}")
+
+
+def test_a_frames_manifest_without_a_pad_is_refused(scoring):
+    board, stem, run = scoring
+    fm = {k: v for k, v in run["frames_manifest"].items() if k != "pad"}
+    (board / "run.json").write_text(json.dumps({**run, "frames_manifest": fm}))
+    refused(board, stem, "no pad value")
+
+
+def test_a_rule_set_from_another_simulator_build_is_refused(scoring):
+    board, stem, _run = scoring
+    meta = json.load(open(stem + "-core.meta.json"))
+    json.dump({**meta, "build": {"name": "b", "rknn_sha256": "old"}}, open(stem + "-core.meta.json", "w"))
+    refused(board, stem, "b-sim-origin-bilinear-cv2-core.meta.json is another simulator build")
+
+
+def test_a_rule_set_without_its_meta_is_refused(scoring):
+    board, stem, _run = scoring
+    os.remove(stem + "-core.meta.json")
+    with pytest.raises(FileNotFoundError, match="core.meta.json"):
+        board_coco.main(["score", str(board), "--sim", stem, "--workers", "1"])
+
+
+def test_a_rule_set_lacking_board_images_is_refused(scoring):
+    board, stem, _run = scoring
+    d = load_detections(stem + "-core.npz")
+    keep = d.image_id != 9
+    save = board_coco.score_coco.save_detections
+    save(stem + "-core.npz", d.image_id[keep], d.class_id[keep], d.score[keep], d.box[keep],
+         [i for i in d.images.tolist() if i != 9])
+    refused(board, stem, r"b-sim-origin-bilinear-cv2-core.npz lacks 1 board images, e.g. \[9\]")
 
 
 @pytest.mark.parametrize("fm", [None, {}])

@@ -59,9 +59,21 @@ def run_chunk(m, frames_dir, files, idx, load):
     return out, ms
 
 
+def frames_digest(d):
+    """Over each frame's name and content hash, in block reads: a replaced file under the same name is another frame."""
+    h = hashlib.sha256()
+    for f in frames(d):
+        fh = hashlib.sha256()
+        with open(os.path.join(d, f), "rb") as fp:
+            for block in iter(lambda: fp.read(1 << 20), b""):
+                fh.update(block)
+        h.update(f"{f}\0{fh.hexdigest()}\n".encode())
+    return h.hexdigest()
+
+
 def fingerprint(blob, frames_dir, chunk):
     """What the chunks depend on; a resume under anything else would mix two models (or framings) in one run."""
-    names = hashlib.sha256("\n".join(frames(frames_dir)).encode()).hexdigest()
+    names = frames_digest(frames_dir)
     manifest = os.path.join(frames_dir, "manifest.json")
     return {"model_sha256": hashlib.sha256(blob).hexdigest(), "chunk": chunk, "frames_sha256": names,
             "frames_manifest": json.load(open(manifest)) if os.path.exists(manifest) else None}

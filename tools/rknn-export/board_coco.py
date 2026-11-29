@@ -7,7 +7,9 @@ board/coco_acc.py runs them on the board. `score` decodes its chunks under both 
 code, scores them and the simulator's detections of the same images with score_coco, measures how far the
 two agree, and writes board.json to --out-dir (default BOARD_OUT_DIR); STEM is the simulator's
 reference-rules stem, STEM-core its core one. Placements come from the annotation sizes; `frames` checks
-that they are prepare's. A board run of another .rknn than the simulator's build is refused unless --allow-other-build.
+that they are prepare's. A board run of another .rknn than the simulator's build is refused unless --allow-other-build;
+frames padded or prepared otherwise than the simulator ran them, and a rule set's result of another simulator build or
+without every board image, are always refused.
 Run `score` with work/mit/venv/bin/python -I -B (pycocotools).
 usage: board_coco.py frames OUT_DIR [--limit 500] [--size 640 | --size W,H]
        board_coco.py score BOARD_OUT_DIR --sim STEM [--out-dir DIR] [--workers 6] [--allow-other-build]
@@ -143,7 +145,31 @@ def check_runs(run, meta, sim_images, ids, allow_other_build):
                or fm["resample"] != meta["resample"]):
         sys.exit(f"frames were prepared at {fm['size']} {fm['mode']} {fm['resample']}, the simulator ran "
                  f"{meta['size']} {meta['mode']} {meta['resample']}")
+    # the simulator's meta does not record its padding: prepare's constant is what it fed
+    if "pad" not in fm:
+        sys.exit("the frames manifest records no pad value, so the letterbox padding cannot be checked; "
+                 "rerun `frames`")
+    if fm["pad"] != coco_run.PAD:
+        sys.exit(f"frames were padded with {fm['pad']}, the simulator pads with {coco_run.PAD}")
     return same
+
+
+def check_rule_sets(st, sims, metas, ids):
+    """Every rule set's simulator result is one build with the reference's and covers the board images. Each rule
+    set has its own .meta.json, with the build fields; the npz holds only detections and the image list."""
+    ident = lambda m: {"rknn_sha256": (m.get("build") or {}).get("rknn_sha256"), "rknn_sha256s": m.get("rknn_sha256s")}
+    want = ident(metas["reference"])
+    for r in RULES:
+        if r == "reference":
+            continue
+        have = ident(metas[r])
+        if have != want:
+            sys.exit(f"{st[r]}.meta.json is another simulator build than {st['reference']}.meta.json "
+                     f"({have} against {want}); rerun sim_coco.py for every rule set")
+        missing = sorted(set(ids) - set(sims[r].images.tolist()))
+        if missing:
+            sys.exit(f"{st[r]}.npz lacks {len(missing)} board images, e.g. {missing[:3]}; "
+                     "they would count as no detections")
 
 
 def decode_board(paths, ann, size, logits, workers):
@@ -188,11 +214,13 @@ def _ap(r):
 def score(board_dir, stem, out_dir, workers, allow_other_build):
     st = {r: stem + ("" if r == "reference" else f"-{r}") for r in RULES}
     sims = {r: score_coco.load_detections(s + ".npz") for r, s in st.items()}
-    meta = json.load(open(st["reference"] + ".meta.json"))
+    metas = {r: json.load(open(s + ".meta.json")) for r, s in st.items()}
+    meta = metas["reference"]
     run = json.load(open(os.path.join(board_dir, "run.json")))
     paths = board_chunks(board_dir)
     ids = board_ids(paths)
     same = check_runs(run, meta, sims["reference"].images, ids, allow_other_build)
+    check_rule_sets(st, sims, metas, ids)
     with open(sim_coco.ANN) as f:
         ann = {im["id"]: im for im in json.load(f)["images"]}
     size = coco_run._wh(meta["size"])

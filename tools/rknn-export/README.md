@@ -477,7 +477,10 @@ on the board, fetching every output as float and keeping `box*` and
 `cls*`; `board_coco.py score` decodes those with the code that scored the
 simulator and sets the two side by side. A board run of another `.rknn` than the simulator's build is
 refused unless `--allow-other-build`; so is a rerun into the same output
-directory with another `.rknn`.
+directory with another `.rknn` or with a frame whose bytes changed. `score` also
+refuses frames padded or prepared otherwise than the simulator ran them, and
+a rule set whose simulator result is another build than the reference's or
+lacks a board image.
 
 The three 640 rungs on the Green (librknnrt 2.3.2), first 500 val2017
 images, 2026-11-28. AP is board / simulator on those images. "matched" is
