@@ -7,9 +7,9 @@
 //! the mapping from tensor attrs to [`ModelIo`], the input check, the loader's
 //! failure paths, the artifact refusals (empty, not a regular file), and the
 //! call sequence, the input descriptor, the output-buffer guard, the input
-//! mems' binding, refusals and teardown, the engine's slots and the probe's
-//! [`Contexts`] over stub entry points. The board run is the proof of the
-//! runtime.
+//! and output mems' binding, sync, refusals and teardown, the engine's slots
+//! and the probe's [`Contexts`] over stub entry points. The board run is the
+//! proof of the runtime.
 //!
 //! The steps [`Backend::run`] is made of, and the input mems
 //! ([`RknnBackend::bind_input`]), are public for the probe's `--infer`, which
@@ -18,9 +18,12 @@
 //! [`Contexts`].
 //!
 //! The artifact folds its normalisation and quantisation in, so it takes the
-//! frame's own bytes ([`InputElement::U8Pixels`]), NHWC; the runtime hands
-//! back dequantized f32 outputs (`want_float`), so nothing is listed in
-//! [`ModelIo::u8_outputs`].
+//! frame's own bytes ([`InputElement::U8Pixels`]), NHWC. Its outputs leave
+//! the NPU one of two ways, settled at open by `int8_outputs`: as int8
+//! codes in output mems the backend binds, which [`Tensors::get_i8`] lends
+//! and [`Tensors::get`] dequantizes on demand, or as dequantized f32 from
+//! `rknn_outputs_get` (`want_float`). Either way [`Tensors::get`] serves f32,
+//! so nothing is listed in [`ModelIo::u8_outputs`].
 //!
 //! Which channel order and scale an artifact folds in is fixed at conversion
 //! ("Input conventions" in `tools/rknn-export/README.md`) and nothing queried
@@ -29,7 +32,7 @@
 
 pub mod sys;
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::ffi::{c_int, c_void, OsString};
 use std::io::Read as _;
 use std::os::fd::{BorrowedFd, RawFd};
@@ -40,7 +43,7 @@ use std::sync::Arc;
 use anyhow::{bail, Context as _, Result};
 use cairn_detect::infer::{
     Backend, Capabilities, Declared, Descriptor, InputElement, InputSize, InputTensor, ModelIo,
-    Provider, Raw, SessionOptions, TensorLayout, TensorValues, Tensors,
+    Provider, Raw, RawI8, SessionOptions, TensorLayout, TensorValues, Tensors,
 };
 
 /// The runtime the loader's search path finds when nothing names one: no
@@ -157,7 +160,11 @@ unsafe impl Send for MemPtr {}
 struct Session {
     library: sys::Library,
     ctx: sys::Context,
+    /// Input mems, by [`InputMem`].
     mems: Vec<MemPtr>,
+    /// One per output in the model's order where [`int8_outputs`] binds
+    /// them, else none.
+    output_mems: Vec<MemPtr>,
     /// The artifact bytes `rknn_init` was handed. rk.py keeps its copy for the
     /// context's lifetime and the API does not say the runtime copies it, so
     /// this one is freed only after `rknn_destroy`. A duplicate holds its
@@ -203,7 +210,7 @@ impl Drop for Session {
         // A mem is freed through its context, so the mems go first. One
         // exists only where the mem entry points loaded.
         if let Ok(api) = &self.library.mem {
-            for mem in self.mems.drain(..) {
+            for mem in self.mems.drain(..).chain(self.output_mems.drain(..)) {
                 // SAFETY: a mem the runtime returned on the live `ctx`,
                 // destroyed once, here.
                 let code = unsafe { (api.destroy_mem)(self.ctx, mem.0.as_ptr()) };
@@ -235,9 +242,17 @@ struct OutputMeta {
     elems: usize,
 }
 
+/// Where a context's outputs are read from after `rknn_run`.
+enum Fetch {
+    /// `rknn_outputs_get` with `want_float`.
+    Float,
+    /// The bound output mems, with each output's zero point and scale.
+    Int8(Vec<(i32, f32)>),
+}
+
 /// `Send` through `MemPtr`'s `unsafe impl` alone: the context is an
-/// integer handle, and a run's output pointers live in the `RunOutputs` that
-/// borrows it.
+/// integer handle, the output mems are `MemPtr`s, and a float run's output
+/// pointers live in the `RunOutputs` that borrows it.
 ///
 /// Two backends run at once on two contexts, from two threads, with nothing
 /// mutable between them: each has its own context, mems, held input and
@@ -252,6 +267,7 @@ pub struct RknnBackend {
     io: ModelIo,
     input_size: InputSize,
     outputs: Vec<OutputMeta>,
+    fetch: Fetch,
     /// The native input attr, queried at the first use.
     native: Option<sys::TensorAttr>,
     /// The last [`RknnBackend::set_input`]'s tensor, whose bytes the runtime
@@ -347,9 +363,29 @@ impl RknnBackend {
         Ok(held)
     }
 
-    /// `rknn_outputs_get`, the buffers checked, released when the result
-    /// drops.
+    /// The outputs as the open settled: each output mem synced from the
+    /// device, or `rknn_outputs_get` with the buffers checked and released
+    /// when the result drops.
     pub fn outputs(&mut self) -> Result<Box<dyn Tensors + '_>> {
+        if let Fetch::Int8(quant) = &self.fetch {
+            // Here, inside `run`, not in `get_i8`: the detector times `run`,
+            // and without the sync the CPU can read the codes of an earlier
+            // run (seen on the board).
+            let api = self.mem_api()?;
+            for mem in &self.session.output_mems {
+                // SAFETY: a live mem of the live `ctx`; the mode is a plain
+                // value.
+                check("rknn_mem_sync", unsafe {
+                    (api.mem_sync)(self.session.ctx, mem.0.as_ptr(), sys::MEM_SYNC_FROM_DEVICE)
+                })?;
+            }
+            let floats = quant.iter().map(|_| OnceCell::new()).collect();
+            return Ok(Box::new(MemOutputs {
+                backend: self,
+                quant,
+                floats,
+            }));
+        }
         let (library, ctx) = (&self.session.library, self.session.ctx);
         let mut outs: Vec<sys::Output> = (0..self.outputs.len() as u32)
             .map(|index| sys::Output {
@@ -403,8 +439,8 @@ impl RknnBackend {
 impl RknnBackend {
     /// [`Backend::open`] over a runtime already loaded, so the runtime's path
     /// is chosen in one place. No [`SessionOptions`]: none of it is this
-    /// runtime's — the artifact folds its quantisation in and the runtime
-    /// dequantizes its own outputs.
+    /// runtime's — the artifact folds its input's quantisation in, and its
+    /// outputs' is in their own attrs.
     pub fn with_library(library: sys::Library, model: &Path) -> Result<Self> {
         // An unbounded read of a stream or a growing file would exhaust a
         // board's memory, so the read is capped at the size the open file
@@ -451,6 +487,7 @@ impl RknnBackend {
             library,
             ctx,
             mems: Vec::new(),
+            output_mems: Vec::new(),
             model: Arc::new(bytes),
         };
 
@@ -501,19 +538,78 @@ impl RknnBackend {
             );
         }
         let input = session.input_attr(0)?;
-        let outputs = (0..num.n_output)
+        let attrs = (0..num.n_output)
             .map(|index| session.output_attr(index))
             .collect::<Result<Vec<_>>>()?;
-        let (io, input_size, outputs) = model_io(model, &input, &outputs)?;
-        Ok(Self {
+        let (io, input_size, outputs) = model_io(model, &input, &attrs)?;
+        let mut backend = Self {
             session,
             artifact: model.to_path_buf(),
             io,
             input_size,
             outputs,
+            fetch: Fetch::Float,
             native: None,
             held: None,
-        })
+        };
+        match (int8_outputs(&attrs), &backend.session.library.mem) {
+            (Some(quant), Ok(_)) => {
+                backend.bind_outputs(&attrs)?;
+                backend.fetch = Fetch::Int8(quant);
+            }
+            (Some(_), Err(missing)) => {
+                cairn_detect::note!("rknn: {missing}; the int8 outputs are fetched as floats");
+            }
+            (None, _) => {}
+        }
+        Ok(backend)
+    }
+
+    /// An output mem per output, bound as dense NCHW INT8 so the runtime
+    /// writes exactly what [`RawI8`] lends (the native layout is NC1HWC2).
+    /// Each mem is the session's before it is checked, so a failure part-way
+    /// destroys what was made, once.
+    fn bind_outputs(&mut self, attrs: &[sys::TensorAttr]) -> Result<()> {
+        let api = self.mem_api()?.clone();
+        for (attr, meta) in attrs.iter().zip(&self.outputs) {
+            let mut attr = *attr;
+            attr.type_ = sys::TENSOR_INT8;
+            attr.fmt = sys::TENSOR_NCHW;
+            attr.pass_through = 0;
+            let elems = u32::try_from(meta.elems).context("rknn output over 4 GiB")?;
+            // The attr's two sizes disagree for some outputs (a padded
+            // `size_with_stride`), and the API does not say which the runtime
+            // writes to, so the mem holds the larger; only `elems` is lent.
+            let size = attr.size.max(attr.size_with_stride).max(elems);
+            // SAFETY: `ctx` is live; a size is all the call takes.
+            let mem = unsafe { (api.create_mem)(self.session.ctx, size) };
+            let mem = NonNull::new(mem).context("rknn_create_mem returned no mem")?;
+            self.session.output_mems.push(MemPtr(mem));
+            // SAFETY: a descriptor the runtime just returned, live until drop.
+            let (given, virt) = unsafe { (mem.as_ref().size, mem.as_ref().virt_addr) };
+            if given < size || virt.is_null() {
+                bail!(
+                    "rknn_create_mem returned a {given}-byte mem at {virt:?} for output {:?}, \
+                     which needs {size} bytes",
+                    meta.name
+                );
+            }
+            // SAFETY: a live mem of the live `ctx` and a live attr, both read
+            // during the call.
+            check("rknn_set_io_mem", unsafe {
+                (api.set_io_mem)(self.session.ctx, mem.as_ptr(), &mut attr)
+            })
+            .with_context(|| format!("binding output {:?}", meta.name))?;
+        }
+        Ok(())
+    }
+
+    /// The index of the output the artifact calls `name`.
+    fn output_index(&self, name: &str) -> Result<usize> {
+        self.outputs
+            .iter()
+            .position(|meta| meta.name == name)
+            .with_context(|| format!("the artifact has no output {name:?}"))
     }
 
     /// The input attr `rknn_query` reports for the NPU's own layout.
@@ -667,6 +763,7 @@ fn duplicate(parent: &RknnBackend) -> Result<RknnBackend> {
         library: library.clone(),
         ctx,
         mems: Vec::new(),
+        output_mems: Vec::new(),
         model: Arc::clone(&parent.session.model),
     };
     if from != parent.session.ctx {
@@ -769,12 +866,7 @@ struct RunOutputs<'a> {
 
 impl Tensors for RunOutputs<'_> {
     fn get(&self, name: &str) -> Result<Raw<'_>> {
-        let index = self
-            .backend
-            .outputs
-            .iter()
-            .position(|meta| meta.name == name)
-            .with_context(|| format!("the artifact has no output {name:?}"))?;
+        let index = self.backend.output_index(name)?;
         let meta = &self.backend.outputs[index];
         // SAFETY: `outputs` checked this buffer is non-null, f32-aligned and
         // exactly `elems` f32s before returning `self`, and the runtime keeps
@@ -786,6 +878,10 @@ impl Tensors for RunOutputs<'_> {
             dims: meta.dims.clone(),
             values,
         })
+    }
+
+    fn get_i8(&self, name: &str) -> Result<Option<RawI8<'_>>> {
+        self.backend.output_index(name).map(|_| None)
     }
 }
 
@@ -810,6 +906,48 @@ impl Drop for RunOutputs<'_> {
     }
 }
 
+/// A run's outputs in the context's output mems, synced from the device.
+struct MemOutputs<'a> {
+    backend: &'a RknnBackend,
+    quant: &'a [(i32, f32)],
+    /// [`Tensors::get`]'s values, made at its first ask for each output,
+    /// which the detector makes only for a frame it does not decode from
+    /// int8.
+    floats: Vec<OnceCell<Vec<f32>>>,
+}
+
+impl MemOutputs<'_> {
+    fn codes(&self, index: usize) -> RawI8<'_> {
+        let meta = &self.backend.outputs[index];
+        let mem = self.backend.session.output_mems[index].0;
+        let (zero_point, scale) = self.quant[index];
+        // SAFETY: `bind_outputs` checked the mem holds at least `elems` bytes
+        // at a non-null `virt_addr`, live until the session drops; the runtime
+        // writes it only inside `rknn_run` on this context, which takes the
+        // backend mutably, and this borrows it for as long as the codes live.
+        let codes =
+            unsafe { std::slice::from_raw_parts(mem.as_ref().virt_addr.cast::<i8>(), meta.elems) };
+        RawI8::new(meta.dims.clone(), codes, zero_point, scale)
+    }
+}
+
+impl Tensors for MemOutputs<'_> {
+    fn get(&self, name: &str) -> Result<Raw<'_>> {
+        let index = self.backend.output_index(name)?;
+        let codes = self.codes(index);
+        let values = self.floats[index]
+            .get_or_init(|| codes.values.iter().map(|&q| codes.dequantize(q)).collect());
+        Ok(Raw {
+            dims: codes.dims,
+            values,
+        })
+    }
+
+    fn get_i8(&self, name: &str) -> Result<Option<RawI8<'_>>> {
+        Ok(Some(self.codes(self.backend.output_index(name)?)))
+    }
+}
+
 /// The text of a fixed `char` array, which a foreign runtime may leave
 /// without its NUL.
 fn c_text(bytes: &[u8]) -> String {
@@ -827,6 +965,24 @@ fn attr_dims(attr: &sys::TensorAttr) -> Result<&[u32]> {
             sys::MAX_DIMS
         )
     })
+}
+
+/// Each output's zero point and scale when every output is 4-D INT8 under
+/// affine quantization, which is when the backend binds output mems and lends
+/// int8 codes; `None` puts the whole model on `rknn_outputs_get` (a 3-D head
+/// such as YOLOX's, or one output of another type). All or none: the split
+/// decode takes all six int8 or none, and nothing has tried
+/// `rknn_outputs_get` beside bound output mems.
+fn int8_outputs(attrs: &[sys::TensorAttr]) -> Option<Vec<(i32, f32)>> {
+    let int8 = |a: &sys::TensorAttr| {
+        a.n_dims == 4
+            && a.type_ == sys::TENSOR_INT8
+            && a.qnt_type == sys::TENSOR_QNT_AFFINE_ASYMMETRIC
+    };
+    attrs
+        .iter()
+        .map(|a| int8(a).then_some((a.zp, a.scale)))
+        .collect()
 }
 
 /// What the artifact's attrs say, as [`ModelIo`] and the geometry the run
@@ -914,7 +1070,7 @@ fn check_input(input: &mut InputTensor, size: InputSize) -> Result<&mut [u8]> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::{
         AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst,
     };
@@ -1147,6 +1303,8 @@ pub(crate) mod tests {
     static NATIVE_W_STRIDE: AtomicU32 = AtomicU32::new(0);
     static NATIVE_SIZE: AtomicU32 = AtomicU32::new(72);
     static CREATE_NULL: AtomicBool = AtomicBool::new(false);
+    /// The fd of the one create that returns no mem, -1 for none.
+    static CREATE_NULL_AT: AtomicI32 = AtomicI32::new(-1);
     static SET_IO_CODE: AtomicI32 = AtomicI32::new(0);
     static NEXT_FD: AtomicI32 = AtomicI32::new(0);
     static MEM_SHORT: AtomicU32 = AtomicU32::new(0);
@@ -1160,6 +1318,19 @@ pub(crate) mod tests {
     /// How many duplicates succeed before `DUP_CODE` applies.
     static DUP_FAIL_FROM: AtomicU64 = AtomicU64::new(0);
     static PER_CTX: Mutex<BTreeMap<sys::Context, CtxState>> = Mutex::new(BTreeMap::new());
+    /// The outputs every context reports, when set; else `N_OUTPUT` copies
+    /// of one FP16 `output` of `OUTPUT_DIMS`.
+    static STUB_OUTPUTS: Mutex<Vec<sys::TensorAttr>> = Mutex::new(Vec::new());
+    /// Every output mem `rknn_set_io_mem` bound and not yet destroyed.
+    static BOUND: Mutex<Vec<Bound>> = Mutex::new(Vec::new());
+    /// What the last run wrote to each bound mem, by address, which only a
+    /// sync from the device makes visible at its `virt_addr`.
+    static DEVICE: Mutex<BTreeMap<usize, Vec<i8>>> = Mutex::new(BTreeMap::new());
+    /// Every mem created and not yet destroyed, by address.
+    static LIVE_MEMS: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+    static DOUBLE_DESTROYS: AtomicUsize = AtomicUsize::new(0);
+    /// Each `rknn_outputs_get` entry's `want_float`.
+    static WANT_FLOAT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
     /// How many `rknn_run`s must be inside at once before any returns; 0 for
     /// none. A run that waits `GATE_BOUND` without seeing them all fails.
     static RUN_GATE: AtomicUsize = AtomicUsize::new(0);
@@ -1171,11 +1342,21 @@ pub(crate) mod tests {
     pub(crate) const PARENT: sys::Context = 7;
     pub(crate) const FIRST_DUP: sys::Context = 1000;
 
-    /// One context's input and the output buffer it lent, if one is out.
+    /// One context's input and the output buffers it lent, if any are out.
     #[derive(Default)]
     struct CtxState {
         input: Vec<u8>,
-        out: Option<Box<[f32]>>,
+        out: Option<Vec<Box<[f32]>>>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct Bound {
+        ctx: sys::Context,
+        output: usize,
+        mem: usize,
+        type_: c_int,
+        fmt: c_int,
+        pass_through: u8,
     }
 
     struct SetInput {
@@ -1214,6 +1395,7 @@ pub(crate) mod tests {
         NATIVE_W_STRIDE.store(0, SeqCst);
         NATIVE_SIZE.store(72, SeqCst);
         CREATE_NULL.store(false, SeqCst);
+        CREATE_NULL_AT.store(-1, SeqCst);
         SET_IO_CODE.store(0, SeqCst);
         NEXT_FD.store(0, SeqCst);
         MEM_SHORT.store(0, SeqCst);
@@ -1226,7 +1408,47 @@ pub(crate) mod tests {
         PER_CTX.lock().unwrap().clear();
         RUN_GATE.store(0, SeqCst);
         *ARRIVED.lock().unwrap() = 0;
+        STUB_OUTPUTS.lock().unwrap().clear();
+        BOUND.lock().unwrap().clear();
+        DEVICE.lock().unwrap().clear();
+        LIVE_MEMS.lock().unwrap().clear();
+        DOUBLE_DESTROYS.store(0, SeqCst);
+        WANT_FLOAT.lock().unwrap().clear();
         guard
+    }
+
+    fn reported_outputs() -> Vec<sys::TensorAttr> {
+        let set = STUB_OUTPUTS.lock().unwrap().clone();
+        if !set.is_empty() {
+            return set;
+        }
+        let one = output(b"output\0", &OUTPUT_DIMS.lock().unwrap());
+        vec![one; N_OUTPUT.load(SeqCst) as usize]
+    }
+
+    fn elems(attr: &sys::TensorAttr) -> usize {
+        attr_dims(attr).unwrap().iter().product::<u32>() as usize
+    }
+
+    fn quantized(attr: &sys::TensorAttr) -> bool {
+        attr.type_ == sys::TENSOR_INT8 && attr.qnt_type == sys::TENSOR_QNT_AFFINE_ASYMMETRIC
+    }
+
+    /// Code `i` of output `k` after a run on `input`: its byte `i + k`, less
+    /// 128, so each output differs and a code tracks its own frame.
+    fn stub_code(input: &[u8], k: usize, i: usize) -> i8 {
+        input.get(i + k).map_or(0, |&b| b.wrapping_sub(128) as i8)
+    }
+
+    /// Value `i` of output `k` as `rknn_outputs_get` hands it back as a
+    /// float: an int8 output's code dequantized, else byte `i + k`.
+    fn stub_value(input: &[u8], attr: &sys::TensorAttr, k: usize, i: usize) -> f32 {
+        if quantized(attr) {
+            let code = stub_code(input, k, i);
+            RawI8::new(Vec::new(), &[], attr.zp, attr.scale).dequantize(code)
+        } else {
+            input.get(i + k).map_or(0.0, |&b| f32::from(b))
+        }
     }
 
     unsafe extern "C" fn stub_init(
@@ -1285,7 +1507,7 @@ pub(crate) mod tests {
                 sys::QUERY_IN_OUT_NUM => {
                     *info.cast() = sys::IoNum {
                         n_input: N_INPUT.load(SeqCst),
-                        n_output: N_OUTPUT.load(SeqCst),
+                        n_output: reported_outputs().len() as u32,
                     };
                 }
                 sys::QUERY_INPUT_ATTR => {
@@ -1293,7 +1515,11 @@ pub(crate) mod tests {
                     *info.cast() = input(&[1, h, w, 3]);
                 }
                 sys::QUERY_OUTPUT_ATTR => {
-                    *info.cast() = output(b"output\0", &OUTPUT_DIMS.lock().unwrap());
+                    let index = (*info.cast::<sys::TensorAttr>()).index;
+                    let Some(&attr) = reported_outputs().get(index as usize) else {
+                        return -1;
+                    };
+                    *info.cast() = sys::TensorAttr { index, ..attr };
                 }
                 sys::QUERY_NATIVE_INPUT_ATTR => {
                     let mut native = input(&[1, 4, 6, 3]);
@@ -1351,37 +1577,62 @@ pub(crate) mod tests {
                 return -2;
             }
         }
-        RUN_CODE.load(SeqCst)
+        let code = RUN_CODE.load(SeqCst);
+        if code == 0 {
+            let input = PER_CTX
+                .lock()
+                .unwrap()
+                .get(&ctx)
+                .map(|s| s.input.clone())
+                .unwrap_or_default();
+            let outputs = reported_outputs();
+            let bound: Vec<Bound> = BOUND.lock().unwrap().clone();
+            for b in bound.iter().filter(|b| b.ctx == ctx) {
+                let n = elems(&outputs[b.output]);
+                let codes = (0..n).map(|i| stub_code(&input, b.output, i)).collect();
+                DEVICE.lock().unwrap().insert(b.mem, codes);
+            }
+        }
+        code
     }
 
     unsafe extern "C" fn stub_outputs_get(
         ctx: sys::Context,
-        _: u32,
+        n: u32,
         outs: *mut sys::Output,
         _: *mut c_void,
     ) -> c_int {
         on(ctx, "rknn_outputs_get");
         call("rknn_outputs_get");
-        // Byte i of this context's last input as output value i, 0 past its
-        // end: what a context returns is its own input's, and nobody else's.
-        let elems: u32 = OUTPUT_DIMS.lock().unwrap().iter().product();
+        // Every output from this context's last input ([`stub_value`]): what
+        // a context returns is its own input's, and nobody else's.
+        let reported = reported_outputs();
         let mut per_ctx = PER_CTX.lock().unwrap();
         let state = per_ctx.entry(ctx).or_default();
-        let mut values: Box<[f32]> = vec![0.0; elems as usize].into();
-        for (v, &b) in values.iter_mut().zip(&state.input) {
-            *v = f32::from(b);
-        }
         let given = OUT_BYTES.load(SeqCst);
-        // SAFETY: `outputs` passes one live `Output` for the one output
-        // reported; the buffer is boxed in `PER_CTX` until its release.
-        unsafe {
-            (*outs).buf = values.as_mut_ptr().cast();
-            (*outs).size = if given == 0 { elems * 4 } else { given };
+        let mut lent = Vec::new();
+        for j in 0..n as usize {
+            // SAFETY: `outputs` passes `n` live `Output`s; each buffer is
+            // boxed in `PER_CTX` until its release.
+            let out = unsafe { &mut *outs.add(j) };
+            WANT_FLOAT.lock().unwrap().push(out.want_float);
+            let k = out.index as usize;
+            let attr = &reported[k];
+            let mut values: Box<[f32]> = (0..elems(attr))
+                .map(|i| stub_value(&state.input, attr, k, i))
+                .collect();
+            out.buf = values.as_mut_ptr().cast();
+            out.size = if given == 0 {
+                values.len() as u32 * 4
+            } else {
+                given
+            };
+            lent.push(values);
         }
         if state.out.is_some() {
             return -1;
         }
-        state.out = Some(values);
+        state.out = Some(lent);
         0
     }
 
@@ -1406,63 +1657,113 @@ pub(crate) mod tests {
         0
     }
 
-    /// A boxed descriptor whose fd numbers it, so the log tells mems apart.
-    fn stub_mem(call_name: &str, size: u32) -> *mut sys::TensorMem {
+    /// A boxed descriptor over a zeroed host buffer of its size, whose fd
+    /// numbers it so the log tells mems apart.
+    fn stub_mem(ctx: sys::Context, call_name: &str, size: u32) -> *mut sys::TensorMem {
+        on(ctx, "rknn_create_mem");
         let fd = NEXT_FD.fetch_add(1, SeqCst);
         call(format!("{call_name} {size} -> {fd}"));
-        if CREATE_NULL.load(SeqCst) {
+        if CREATE_NULL.load(SeqCst) || CREATE_NULL_AT.load(SeqCst) == fd {
             return ptr::null_mut();
         }
         // SAFETY: null pointers and zeros are valid for every field.
         let mut mem: sys::TensorMem = unsafe { std::mem::zeroed() };
         (mem.fd, mem.size) = (fd, size - MEM_SHORT.load(SeqCst));
-        Box::into_raw(Box::new(mem))
+        let host: Box<[u8]> = vec![0; mem.size as usize].into();
+        mem.virt_addr = Box::into_raw(host).cast();
+        let mem = Box::into_raw(Box::new(mem));
+        LIVE_MEMS.lock().unwrap().insert(mem as usize);
+        mem
     }
 
-    unsafe extern "C" fn stub_create_mem(_: sys::Context, size: u32) -> *mut sys::TensorMem {
-        stub_mem("rknn_create_mem", size)
+    unsafe extern "C" fn stub_create_mem(ctx: sys::Context, size: u32) -> *mut sys::TensorMem {
+        stub_mem(ctx, "rknn_create_mem", size)
     }
 
     unsafe extern "C" fn stub_create_mem_from_fd(
-        _: sys::Context,
+        ctx: sys::Context,
         fd: c_int,
         _: *mut c_void,
         size: u32,
         _: c_int,
     ) -> *mut sys::TensorMem {
-        stub_mem(&format!("rknn_create_mem_from_fd({fd})"), size)
+        stub_mem(ctx, &format!("rknn_create_mem_from_fd({fd})"), size)
     }
 
-    unsafe extern "C" fn stub_destroy_mem(_: sys::Context, mem: *mut sys::TensorMem) -> c_int {
-        // SAFETY: a `stub_mem` box; destroying one twice would be a double
-        // free.
+    unsafe extern "C" fn stub_destroy_mem(ctx: sys::Context, mem: *mut sys::TensorMem) -> c_int {
+        on(ctx, "rknn_destroy_mem");
+        // Counted instead of freed, so a second destroy fails a test rather
+        // than the process.
+        if !LIVE_MEMS.lock().unwrap().remove(&(mem as usize)) {
+            DOUBLE_DESTROYS.fetch_add(1, SeqCst);
+            return -1;
+        }
+        DEVICE.lock().unwrap().remove(&(mem as usize));
+        BOUND.lock().unwrap().retain(|b| b.mem != mem as usize);
+        // SAFETY: a live `stub_mem` box and its host buffer, freed once.
         let mem = unsafe { Box::from_raw(mem) };
+        let host = ptr::slice_from_raw_parts_mut(mem.virt_addr.cast::<u8>(), mem.size as usize);
+        // SAFETY: as above.
+        drop(unsafe { Box::from_raw(host) });
         call(format!("rknn_destroy_mem {}", mem.fd));
         0
     }
 
     unsafe extern "C" fn stub_set_io_mem(
-        _: sys::Context,
+        ctx: sys::Context,
         mem: *mut sys::TensorMem,
         attr: *mut sys::TensorAttr,
     ) -> c_int {
-        // SAFETY: `bind_input` passes a live mem and a live attr.
-        let (mem, a) = unsafe { (&*mem, &*attr) };
+        // SAFETY: `bind_input` and `bind_outputs` pass a live mem and a live
+        // attr.
+        let (mem_ref, a) = unsafe { (&*mem, &*attr) };
         let (ty, fmt) = (sys::type_name(a.type_), sys::format_name(a.fmt));
         call(format!(
             "rknn_set_io_mem {} {ty} {fmt} pt{} {}",
-            mem.fd, a.pass_through, a.size_with_stride
+            mem_ref.fd, a.pass_through, a.size_with_stride
         ));
-        SET_IO_CODE.load(SeqCst)
+        let code = SET_IO_CODE.load(SeqCst);
+        // An output is told from the input by its name, as no attr field
+        // says which it is.
+        let name = c_text(&a.name);
+        let output = reported_outputs()
+            .iter()
+            .position(|o| c_text(&o.name) == name);
+        if let (0, Some(output)) = (code, output) {
+            BOUND.lock().unwrap().push(Bound {
+                ctx,
+                output,
+                mem: mem as usize,
+                type_: a.type_,
+                fmt: a.fmt,
+                pass_through: a.pass_through,
+            });
+        }
+        code
     }
 
     unsafe extern "C" fn stub_mem_sync(
-        _: sys::Context,
+        ctx: sys::Context,
         mem: *mut sys::TensorMem,
         mode: c_int,
     ) -> c_int {
-        // SAFETY: `sync_input` passes a live mem.
-        call(format!("rknn_mem_sync {} {mode}", unsafe { &*mem }.fd));
+        on(ctx, "rknn_mem_sync");
+        // SAFETY: `sync_input` and `outputs` pass a live mem.
+        let mem_ref = unsafe { &*mem };
+        call(format!("rknn_mem_sync {} {mode}", mem_ref.fd));
+        if mode == sys::MEM_SYNC_FROM_DEVICE {
+            if let Some(codes) = DEVICE.lock().unwrap().get(&(mem as usize)) {
+                // SAFETY: a bound output mem's host buffer, at least as long
+                // as the output's codes.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        codes.as_ptr(),
+                        mem_ref.virt_addr.cast::<i8>(),
+                        codes.len(),
+                    )
+                };
+            }
+        }
         0
     }
 
@@ -1728,6 +2029,350 @@ pub(crate) mod tests {
         assert!(msg.contains("has no rknn_create_mem"), "{msg}");
         drop(backend);
         assert_eq!(calls().last().unwrap(), "rknn_destroy");
+    }
+
+    const SPLIT: [&str; 9] = [
+        "box0", "cls0", "sum0", "box1", "cls1", "sum1", "box2", "cls2", "sum2",
+    ];
+
+    /// A 64x64 split head's outputs as the board reports them: NCHW INT8,
+    /// affine, each with its own zero point and scale, and a
+    /// `size_with_stride` past the element count, as the board's `box2` and
+    /// `sum*` have.
+    fn split_outputs() -> Vec<sys::TensorAttr> {
+        SPLIT
+            .iter()
+            .enumerate()
+            .map(|(k, name)| {
+                let side = 8 >> (k / 3);
+                let channels = [64, 80, 1][k % 3];
+                let text = format!("{name}\0");
+                let dims = [1, channels, side, side];
+                let mut a = attr(sys::TENSOR_NCHW, sys::TENSOR_INT8, &dims, text.as_bytes());
+                a.qnt_type = sys::TENSOR_QNT_AFFINE_ASYMMETRIC;
+                let n = channels * side * side;
+                (a.n_elems, a.size, a.size_with_stride) = (n, n, n + 8 * side);
+                (a.zp, a.scale) = match k % 3 {
+                    0 => (k as i32 - 3, 0.05 + k as f32 / 100.0),
+                    1 => (-128, 1.0 / 255.0),
+                    _ => (-128, 0.004),
+                };
+                a
+            })
+            .collect()
+    }
+
+    fn split_model(outputs: Vec<sys::TensorAttr>) {
+        *INPUT_HW.lock().unwrap() = [64, 64];
+        *STUB_OUTPUTS.lock().unwrap() = outputs;
+    }
+
+    fn split_bytes(seed: u8) -> Vec<u8> {
+        (0..64 * 64 * 3)
+            .map(|j: usize| (j as u8).wrapping_mul(7).wrapping_add(seed))
+            .collect()
+    }
+
+    fn split_frame(bytes: Vec<u8>) -> InputTensor {
+        InputTensor::new(
+            InputSize::square(64),
+            TensorLayout::Nhwc,
+            TensorValues::U8(bytes),
+        )
+    }
+
+    /// The codes output `k` holds after a run on `bytes`.
+    fn codes_of(bytes: &[u8], k: usize) -> Vec<i8> {
+        let n = elems(&split_outputs()[k]);
+        (0..n).map(|i| stub_code(bytes, k, i)).collect()
+    }
+
+    fn without_mem() -> sys::Library {
+        sys::Library {
+            mem: Err("the RKNN runtime stub has no rknn_create_mem".into()),
+            ..stub_library()
+        }
+    }
+
+    #[test]
+    fn a_split_head_binds_a_mem_per_output_and_lends_its_codes() {
+        let _guard = stubs();
+        split_model(split_outputs());
+        let mut backend = open_stub("split").unwrap();
+        let bound = BOUND.lock().unwrap().clone();
+        let outputs: Vec<_> = bound.iter().map(|b| b.output).collect();
+        assert_eq!(outputs, (0..9).collect::<Vec<_>>());
+        for b in &bound {
+            assert_eq!(
+                (b.ctx, b.type_, b.fmt, b.pass_through),
+                (PARENT, sys::TENSOR_INT8, sys::TENSOR_NCHW, 0)
+            );
+        }
+        // Each mem holds the larger of the attr's sizes.
+        let sizes: Vec<_> = calls()
+            .iter()
+            .filter_map(|c| c.strip_prefix("rknn_create_mem ").map(str::to_string))
+            .collect();
+        assert_eq!(sizes[2], "128 -> 2", "sum0: 64 codes, size_with_stride 128");
+
+        let bytes = split_bytes(3);
+        let outputs = backend.run(split_frame(bytes.clone())).unwrap();
+        assert!(!calls().contains(&"rknn_outputs_get".to_string()));
+        for (k, name) in SPLIT.iter().enumerate() {
+            let attr = split_outputs()[k];
+            let codes = outputs.get_i8(name).unwrap().expect("not lent as int8");
+            let want: Vec<i64> = attr_dims(&attr)
+                .unwrap()
+                .iter()
+                .map(|&d| i64::from(d))
+                .collect();
+            assert_eq!(codes.dims, want, "{name}");
+            assert_eq!(codes.values.len(), elems(&attr), "{name}: C*H*W codes");
+            assert_eq!(
+                (codes.zero_point, codes.scale),
+                (attr.zp, attr.scale),
+                "{name}"
+            );
+            assert_eq!(codes.values, codes_of(&bytes, k), "{name}");
+        }
+        assert!(err(outputs.get_i8("missing")).contains("no output \"missing\""));
+        assert!(err(outputs.get("missing")).contains("no output \"missing\""));
+    }
+
+    /// The stub shows a run's codes at a mem's `virt_addr` only after a sync
+    /// from the device, so a run without one lends the previous run's.
+    #[test]
+    fn every_run_syncs_each_output_mem_from_the_device_before_lending_it() {
+        let _guard = stubs();
+        split_model(split_outputs());
+        let mut backend = open_stub("sync").unwrap();
+        for seed in [1, 2] {
+            CALLS.lock().unwrap().clear();
+            let bytes = split_bytes(seed);
+            let outputs = backend.run(split_frame(bytes.clone())).unwrap();
+            let syncs: Vec<_> = calls()
+                .into_iter()
+                .filter(|c| c.starts_with("rknn_mem_sync"))
+                .collect();
+            let want: Vec<_> = (0..9).map(|fd| format!("rknn_mem_sync {fd} 2")).collect();
+            assert_eq!(syncs, want);
+            for (k, name) in SPLIT.iter().enumerate() {
+                let codes = outputs.get_i8(name).unwrap().unwrap();
+                assert_eq!(codes.values, codes_of(&bytes, k), "{name}, frame {seed}");
+            }
+        }
+    }
+
+    /// `get` is the same on either path for the same run, dims included,
+    /// and on the int8 path it is the lent codes dequantized, made once.
+    #[test]
+    fn get_serves_the_same_floats_and_dims_on_either_path() {
+        let _guard = stubs();
+        split_model(split_outputs());
+        let mut int8 = open_stub("get-i8").unwrap();
+        let mut float = open_stub_with("get-f32", b"stub", without_mem()).unwrap();
+        assert_eq!(int8.io().outputs, float.io().outputs);
+        let bytes = split_bytes(5);
+        let lent = int8.run(split_frame(bytes.clone())).unwrap();
+        let fetched = float.run(split_frame(bytes)).unwrap();
+        for name in SPLIT {
+            let (ours, theirs) = (lent.get(name).unwrap(), fetched.get(name).unwrap());
+            assert_eq!(ours.dims, theirs.dims, "{name}");
+            assert_eq!(ours.values, theirs.values, "{name}");
+            let codes = lent.get_i8(name).unwrap().unwrap();
+            assert_eq!(codes.dims, theirs.dims, "{name}");
+            let dequantized: Vec<f32> = codes.values.iter().map(|&q| codes.dequantize(q)).collect();
+            assert_eq!(ours.values, dequantized, "{name}");
+            assert!(std::ptr::eq(ours.values, lent.get(name).unwrap().values));
+            assert!(fetched.get_i8(name).unwrap().is_none(), "{name}");
+        }
+    }
+
+    /// YOLOX's head is one 3-D output; int8 and affine are not enough.
+    #[test]
+    fn a_three_d_head_fetches_floats_as_before_and_lends_no_int8() {
+        let _guard = stubs();
+        let mut head = attr(
+            sys::TENSOR_NCHW,
+            sys::TENSOR_INT8,
+            &[1, 126, 85],
+            b"output\0",
+        );
+        head.qnt_type = sys::TENSOR_QNT_AFFINE_ASYMMETRIC;
+        (head.zp, head.scale) = (-27, 0.024);
+        *STUB_OUTPUTS.lock().unwrap() = vec![head];
+        let mut backend = open_stub("yolox").unwrap();
+        assert!(!calls().iter().any(|c| c.starts_with("rknn_create_mem")));
+        assert!(BOUND.lock().unwrap().is_empty());
+        let outputs = backend.run(frame()).unwrap();
+        assert_eq!(calls(), ["rknn_inputs_set", "rknn_run", "rknn_outputs_get"]);
+        assert_eq!(*WANT_FLOAT.lock().unwrap(), [1]);
+        assert!(outputs.get_i8("output").unwrap().is_none());
+        assert_eq!(outputs.get("output").unwrap().dims, [1, 126, 85]);
+        assert!(err(outputs.get_i8("missing")).contains("no output \"missing\""));
+    }
+
+    #[test]
+    fn a_split_head_with_one_output_that_is_not_4d_affine_int8_fetches_every_output_as_floats() {
+        let _guard = stubs();
+        let mut fp16 = split_outputs();
+        fp16[2].type_ = sys::TENSOR_FLOAT16;
+        let mut unquantized = split_outputs();
+        unquantized[7].qnt_type = 0;
+        let mut flat = split_outputs();
+        flat[3] = sys::TensorAttr {
+            n_dims: 3,
+            ..flat[3]
+        };
+        for (what, outputs) in [
+            ("fp16 sum0", fp16),
+            ("cls2 unquantized", unquantized),
+            ("3-D box1", flat),
+        ] {
+            CALLS.lock().unwrap().clear();
+            WANT_FLOAT.lock().unwrap().clear();
+            split_model(outputs);
+            let mut backend = open_stub("mixed").unwrap();
+            assert!(
+                !calls().iter().any(|c| c.starts_with("rknn_create_mem")),
+                "{what}"
+            );
+            let outputs = backend.run(split_frame(split_bytes(0))).unwrap();
+            assert_eq!(*WANT_FLOAT.lock().unwrap(), [1; 9], "{what}");
+            for name in SPLIT {
+                assert!(outputs.get_i8(name).unwrap().is_none(), "{what}: {name}");
+            }
+        }
+    }
+
+    /// Per context, ordered: every mem a context made is destroyed on it,
+    /// before it.
+    fn assert_mems_destroyed_before(ctx: sys::Context, mems: usize) {
+        let events: Vec<_> = BY_CTX
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.0 == ctx && e.1.contains("destroy"))
+            .map(|e| e.1)
+            .collect();
+        let mut want = vec!["rknn_destroy_mem"; mems];
+        want.push("rknn_destroy");
+        assert_eq!(events, want, "context {ctx}");
+    }
+
+    #[test]
+    fn every_context_binds_and_destroys_its_own_output_mems() {
+        let _guard = stubs();
+        split_model(split_outputs());
+        let mut contexts =
+            open_contexts("split", 3, ContextMode::Dup(DestroyOrder::DupFirst)).unwrap();
+        let ctxs = [PARENT, FIRST_DUP, FIRST_DUP + 1];
+        for ctx in ctxs {
+            assert_eq!(
+                called_on("rknn_create_mem")
+                    .iter()
+                    .filter(|&&c| c == ctx)
+                    .count(),
+                9
+            );
+        }
+        let bound = BOUND.lock().unwrap().clone();
+        let mems: BTreeSet<_> = bound.iter().map(|b| b.mem).collect();
+        assert_eq!(mems.len(), 27, "a mem shared between contexts");
+        for (i, backend) in contexts.all().iter_mut().enumerate() {
+            let bytes = split_bytes(10 * i as u8);
+            let outputs = backend.run(split_frame(bytes.clone())).unwrap();
+            assert_eq!(
+                outputs.get_i8("cls1").unwrap().unwrap().values,
+                codes_of(&bytes, 4)
+            );
+        }
+        drop(contexts);
+        for ctx in ctxs {
+            assert_mems_destroyed_before(ctx, 9);
+        }
+        assert!(LIVE_MEMS.lock().unwrap().is_empty());
+        assert_eq!(DOUBLE_DESTROYS.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn an_open_failing_part_way_through_the_output_mems_destroys_those_made_once() {
+        let _guard = stubs();
+        split_model(split_outputs());
+        CREATE_NULL_AT.store(4, SeqCst);
+        assert!(err(open_stub("null")).contains("rknn_create_mem returned no mem"));
+        assert_mems_destroyed_before(PARENT, 4);
+
+        BY_CTX.lock().unwrap().clear();
+        CREATE_NULL_AT.store(-1, SeqCst);
+        SET_IO_CODE.store(-5, SeqCst);
+        let msg = err(open_stub("unbound"));
+        assert!(
+            msg.contains("binding output \"box0\"") && msg.contains("returned -5"),
+            "{msg}"
+        );
+        assert_mems_destroyed_before(PARENT + 1, 1);
+
+        // A duplicate's own failure leaves its parent whole.
+        BY_CTX.lock().unwrap().clear();
+        SET_IO_CODE.store(0, SeqCst);
+        let mut parent = open_stub("parent").unwrap();
+        CREATE_NULL_AT.store(NEXT_FD.load(SeqCst) + 2, SeqCst);
+        assert!(err(parent.sibling()).contains("rknn_create_mem returned no mem"));
+        assert_mems_destroyed_before(FIRST_DUP, 2);
+        drop(parent);
+        assert_mems_destroyed_before(PARENT + 2, 9);
+        assert!(LIVE_MEMS.lock().unwrap().is_empty());
+        assert_eq!(DOUBLE_DESTROYS.load(SeqCst), 0);
+    }
+
+    /// The detector on a `yolov9split` profile finds the same objects
+    /// whether the backend lends codes or fetches floats.
+    #[test]
+    fn the_detector_finds_the_same_objects_from_int8_codes_as_from_floats() {
+        use cairn_detect::infer::{Detector, Fit, Labels, ModelProfile, ScoreFloors};
+
+        let _guard = stubs();
+        split_model(split_outputs());
+        // A class score is a byte over 255, so some cells clear the floor,
+        // and the box codes vary from cell to cell.
+        let bytes = split_bytes(9);
+        let detect = |library: sys::Library, tag: &str| {
+            let backend = open_stub_with(tag, b"stub", library).unwrap();
+            let labels = Labels::load(None).unwrap();
+            let mut detector = Detector::with_backend(
+                Box::new(backend),
+                Path::new("m.rknn"),
+                None,
+                Some(ModelProfile::parse("yolov9split").unwrap()),
+                &labels,
+                false,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{e:#}"));
+            let size = InputSize::square(64);
+            let projection = Fit {
+                inner: size,
+                offset: (0, 0),
+                pad: 0,
+            }
+            .projection(size);
+            let floors = ScoreFloors::parse(r#"{"default": 0.9}"#).unwrap();
+            detector
+                .detect(
+                    TensorValues::U8(bytes.clone()),
+                    projection,
+                    &labels,
+                    &floors,
+                )
+                .unwrap_or_else(|e| panic!("{e:#}"))
+        };
+        let from_codes = detect(stub_library(), "e2e-i8");
+        assert!(!calls().contains(&"rknn_outputs_get".to_string()));
+        let from_floats = detect(without_mem(), "e2e-f32");
+        assert!(calls().contains(&"rknn_outputs_get".to_string()));
+        assert!(!from_codes.is_empty());
+        assert_eq!(from_codes, from_floats);
     }
 
     pub(crate) fn open_contexts(tag: &str, count: usize, mode: ContextMode) -> Result<Contexts> {

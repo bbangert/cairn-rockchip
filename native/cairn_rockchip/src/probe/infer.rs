@@ -3,17 +3,20 @@
 //! dma-buf sync and `rknn_inputs_set`s it; `fd` binds the slot's own dma-buf,
 //! a dup of its fd wrapped once per slot with `rknn_create_mem_from_fd`;
 //! `mem` blits into buffers `rknn_create_mem` allocated and binds those.
-//! Outputs always come back through `rknn_outputs_get`. One geometry per run.
+//! Outputs come back as the backend fetches them: from its output mems, synced
+//! from the device, for a model whose outputs are all 4-D int8, else through
+//! `rknn_outputs_get`. One geometry per run.
 //!
 //! Per sample, each on the wall clock: `blit_ms` the lease and the blit;
 //! `input_ms` the hand-over (`copy`: the read and `rknn_inputs_set`; `fd` and
 //! `mem`: `--sync` and `rknn_set_io_mem`); `run_ms` `rknn_run`; `output_ms`
-//! `rknn_outputs_get`. `cpu_ms` is the calling thread's CPU time across the
-//! four; `proc_cpu_ms` the whole process's over the same span, the runtime's
-//! and MPP's threads included. Then, untimed, the hashes: `out_*` FNV-1a 64 over every output's f32
-//! bytes in the model's order, `in_*` over the bytes the model was handed
-//! (for `fd` and `mem` the slot read back under the sync), each chained over
-//! the samples as `--scale`'s `hash` is. `slot_changes` counts samples whose
+//! that fetch. `cpu_ms` is the calling thread's CPU time across the four;
+//! `proc_cpu_ms` the whole process's over the same span, the runtime's and
+//! MPP's threads included. Then, untimed, the hashes: `out_*` FNV-1a 64 over
+//! every output's f32 bytes in the model's order (int8 outputs as the backend
+//! dequantizes them), `in_*` over the bytes the model was handed (for `fd`
+//! and `mem` the slot read back under the sync), each chained over the
+//! samples as `--scale`'s `hash` is. `slot_changes` counts samples whose
 //! slot was not the previous sample's.
 //!
 //! In `fd` mode `slot_fds_intact` counts the dups handed to the runtime that

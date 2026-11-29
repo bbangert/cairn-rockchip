@@ -63,12 +63,16 @@ cause. The add-on sets `devicetree: true` for it.
   governor as found, `schedutil`, the only governor recorded; it matters
   (below), and it is the host's to set, not this add-on's.
   `rknn_set_core_mask` is not bound: nothing would set it.
-- Frames in and out are copies. Input goes through `rknn_inputs_set`.
+- Frames in are copies. Input goes through `rknn_inputs_set`.
   Importing the scaler's dma-buf instead (`rknn_set_io_mem`) gave
   bit-identical outputs over 200 frames and needed no sync, but saved about
   1 ms a sample, some 2 %, so the shipped chain does not use it. Output comes
-  back as floats from `rknn_outputs_get`: a native output buffer read back at
-  cosine 0.05 under every layout tried
+  back as floats from `rknn_outputs_get`, unless every output is 4-D INT8
+  under affine quantization (a split head): then the backend binds an output
+  mem per output under an NCHW INT8 attr, syncs each from the device after
+  the run, and lends the codes to core's int8 split decode. Their native
+  layout is NC1HWC2, which the NCHW attr has the runtime convert. yolox's 3-D
+  output, read natively, came back at cosine 0.05 under every layout tried
   ([`tools/rknn-export/README.md`](../tools/rknn-export/README.md)).
 - Per-board reality:
   - rk3566 (~1 TOPS): on the HA Green, in the pipeline at 2 fps, INT8

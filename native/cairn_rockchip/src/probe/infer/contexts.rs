@@ -4,7 +4,8 @@
 //! then context 0 alone runs `--samples` timed passes: the baseline, measured
 //! as the threads are. Then one thread per context runs `--samples` passes,
 //! all let go together behind a gate. A pass is `rknn_inputs_set`,
-//! `rknn_run`, `rknn_outputs_get` and the release. `ctx_total`'s `out` is
+//! `rknn_run` and the outputs' fetch (`rknn_outputs_get` and the release, or
+//! the output mems' sync). `ctx_total`'s `out` is
 //! context 0's hash, and a context's `agree` whether its own matches it.
 //!
 //! `ctx` per thread and `ctx_solo` for the baseline: `n` passes, `pps` them
