@@ -471,6 +471,73 @@ shown.
 - `./build_rungs.sh mit` builds the t/s/m rungs into `work/rungs` with
   `MIT_ALGO`, `MIT_CALIB`, `MIT_CALIB_COUNT`.
 
+**On the board.** `board_coco.py frames` writes the first val2017 images as
+the scorer letterboxes them; `board/coco_acc.py` runs them through librknnrt
+on the board, fetching `box*` and `cls*` as float; `board_coco.py score`
+decodes those with the code that scored the simulator and sets the two
+side by side. A board run of another `.rknn` than the simulator's build is
+refused.
+
+The three 640 rungs on the Green (librknnrt 2.3.2), first 500 val2017
+images, 2026-11-28. AP is board / simulator on those images. "matched" is
+the share of one side's detections at score 0.25 or over that the other
+side has, same image and class, at IoU 0.9 or over: simulator in board /
+board in simulator.
+
+| build | rules | AP | AP50 | AP75 | matched | score shift, median / max |
+|---|---|---|---|---|---|---|
+| v9-t clamp32, mmse coco 100 | reference | 41.65 / 41.58 | 55.66 / 55.85 | 45.45 / 45.14 | 0.940 / 0.937 | 0.012 / 0.278 |
+| | core | 40.16 / 40.12 | 54.29 / 54.76 | 43.08 / 42.88 | 0.948 / 0.953 | 0.012 / 0.278 |
+| v9-s clamp32, normal coco 200 | reference | 50.17 / 49.49 | 66.54 / 65.82 | 55.39 / 54.41 | 0.941 / 0.947 | 0.015 / 0.328 |
+| | core | 47.78 / 47.04 | 64.07 / 63.22 | 51.82 / 51.13 | 0.946 / 0.947 | 0.015 / 0.327 |
+| v9-m normal coco 200 | reference | 54.87 / 55.21 | 71.27 / 71.49 | 60.16 / 60.34 | 0.954 / 0.961 | 0.008 / 0.217 |
+| | core | 52.42 / 52.81 | 68.87 / 69.30 | 56.91 / 57.00 | 0.956 / 0.965 | 0.008 / 0.168 |
+
+- The board is not bit-equal to the simulator: about one confident
+  detection in twenty moves or crosses 0.25. The AP difference has no
+  sign (+0.07, +0.68, −0.34 under the reference rules), so the
+  simulator's 5,000-image results above stand for the board.
+
+Time on the Green, same day: `cairn-rockchip-probe` on a 1080p clip,
+`performance` governor, add-on stopped, p50 ms over 30 passes of one
+context, then `rknn_run` alone on three contexts at once. Sizes other than
+640 are timing builds (clamp32, normal coco 200); time does not depend on
+calibration.
+
+| build | `rknn_run` | output fetch | passes/s, one context | passes/s, three |
+|---|---|---|---|---|
+| yolox_s 640 (shipping) | 82.0 | 0.8 | 12.0 | 14.0 |
+| yolox_tiny 416 (shipping) | 29.9 | 0.4 | 32.7 | 40.9 |
+| v9-t 640 | 43.4 | 10.5 | 19.5 | 20.9 |
+| v9-t 640x384 | 27.2 | 7.3 | 28.1 | 34.4 |
+| v9-t 416 | 20.8 | 3.7 | 40.2 | 50.9 |
+| v9-t 320 | 13.3 | 3.5 | 62.1 | 74.9 |
+| v9-s 640 | 85.0 | 7.0 | 10.3 | 11.2 |
+| v9-s 416 | 38.9 | 3.5 | 23.3 | 26.7 |
+| v9-s 320 | 23.7 | 3.6 | 37.7 | 41.9 |
+| v9-m 640 | 196.3 | 10.1 | 4.8 | 5.0 |
+
+- The fetch is `rknn_outputs_get` handing the head's tensors over as
+  float: 3.5 to 10.5 ms a pass where YOLOX takes under 1. The decode after it
+  is not in these numbers, and neither is in the three-context column.
+- v9-s 640 costs the NPU what yolox_s 640 does, v9-t 640 half of it, v9-m
+  2.4 times.
+
+v9-t at 640x384 (`--size 640x384`, clamp32), 5,000 images letterboxed to
+that canvas, simulator. Every op on the NPU.
+
+| build | AP | AP50 | AP75 | core AP |
+|---|---|---|---|---|
+| float ONNX | 35.88 | 50.31 | 38.67 | 34.19 |
+| FP16 | 35.88 | 50.30 | 38.67 | 34.20 |
+| normal, coco 200 | 35.41 | 49.73 | 38.31 | 33.74 |
+| mmse, coco 100 | 35.51 | 49.82 | 38.34 | 33.83 |
+
+- 2.3 AP under the square 640 for 27 ms of NPU time against 43. COCO is
+  mostly 4:3, which a 640x384 canvas shrinks more than it would 16:9
+  footage, so this is a floor for camera footage. These builds were not run
+  on the board.
+
 ## board/
 
 Probes that ran on the Green during bring-up, with the board's `python3` and
@@ -491,6 +558,10 @@ builds, not the pinned rungs.
   gives, at cosine 1.000 (`zcin.log`). A zero-copy output does not: `zc.py`
   read the native buffer back at cosine 0.05 under every layout it tried
   (`zc.log`), so nothing here shows how to read one.
+- `coco_acc.py` is the board half of `board_coco.py` (YOLOv9 above): frames
+  in, the split head's float outputs out in chunks, a rerun resuming where
+  the last stopped. It prints one unprefixed JSON line and keeps no log
+  here; the results are in that section.
 - `conc.py` and `conc.sh` run one context per process, started on one epoch
   (`conc.log`).
 - `heaps.py` and `heapcap.py` allocate from each dma-heap, report what that
