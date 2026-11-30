@@ -232,7 +232,7 @@ defmodule Cairn.RockchipReleaseTest do
 
     assert config.profiles["rknn-acknowledged"].experimental
 
-    for name <- ~w(rknn-yolox rknn-split rknn-yolo26split) do
+    for name <- ~w(rknn-yolox rknn-split rknn-yolov9split rknn-yolo26split) do
       refute config.profiles[name].experimental, name
     end
   end

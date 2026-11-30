@@ -1,0 +1,5 @@
+# The MIT YOLOv9 cut the same way: proven.
+backend: rknn
+model:
+  rknn: test/support/fixtures/models/stub.rknn
+model_profile: yolov9split

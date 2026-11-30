@@ -23,7 +23,8 @@ defmodule Cairn.Rockchip.Board do
   # NPU and detected there. An unproven reason is the toolkit simulator's
   # except where it names the board. Per contract, not per model size (a
   # yolox_nano build passes as yolox and detected nothing in INT8 in the
-  # simulator) nor per family (yolov9 was never converted and shares yolov8's;
+  # simulator) nor per family (a whole-head yolov9 was never converted and
+  # shares yolov8's, while the MIT YOLOv9's split export is `yolov9split`'s;
   # yolov10's is yolo26's export of that head). Rockchip's model zoo covers v8
   # and v11 through the head cut before its box decode: `yolov8split`'s
   # layout, not `yolov8`'s. The backend opens INT8 artifacts only, so an FP16
@@ -31,6 +32,7 @@ defmodule Cairn.Rockchip.Board do
   @conversions %{
     "yolox" => :proven,
     "yolov8split" => :proven,
+    "yolov9split" => :proven,
     "yolo26split" => :proven,
     "yolov10" =>
       {:unproven,

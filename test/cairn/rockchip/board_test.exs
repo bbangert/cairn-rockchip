@@ -35,13 +35,13 @@ defmodule Cairn.Rockchip.BoardTest do
 
   # Contracts by the base's canonical names; the base resolves yolo11 and
   # yolo26 to yolov8 before asking.
-  test "rknn's conversions: three proven, and each unproven one says what was measured" do
+  test "rknn's conversions: four proven, and each unproven one says what was measured" do
     rknn = Board.backends()["rknn"]
 
     assert Capabilities.evidence(rknn) ==
              "https://github.com/bbangert/cairn-rockchip/blob/main/tools/rknn-export/README.md"
 
-    for contract <- ~w(yolox yolov8split yolo26split),
+    for contract <- ~w(yolox yolov8split yolov9split yolo26split),
         do: assert(Capabilities.conversion(rknn, contract) == :proven)
 
     assert {:unproven, why} = Capabilities.conversion(rknn, "yolov8")
