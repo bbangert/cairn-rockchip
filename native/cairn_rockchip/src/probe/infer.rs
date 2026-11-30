@@ -1,6 +1,8 @@
 //! `--infer`: `--scale`'s blit, then the slot handed to the model on the NPU
 //! one of three ways, one way per run — `copy` reads the slot out under the
-//! dma-buf sync and `rknn_inputs_set`s it; `fd` binds the slot's own dma-buf,
+//! dma-buf sync and hands it to the backend as the engine does
+//! (`rknn_inputs_set`, or on the int8 output path a copy into the backend's
+//! own bound input mem); `fd` binds the slot's own dma-buf,
 //! a dup of its fd wrapped once per slot with `rknn_create_mem_from_fd`;
 //! `mem` blits into buffers `rknn_create_mem` allocated and binds those.
 //! Outputs come back as the backend fetches them: from its output mems, synced
@@ -10,7 +12,7 @@
 //! run.
 //!
 //! Per sample, each on the wall clock: `blit_ms` the lease and the blit;
-//! `input_ms` the hand-over (`copy`: the read and `rknn_inputs_set`; `fd` and
+//! `input_ms` the hand-over (`copy`: the read and that hand-over; `fd` and
 //! `mem`: `--sync` and `rknn_set_io_mem`); `run_ms` `rknn_run`; `output_ms`
 //! that fetch, which is the syncs on the int8 path and `rknn_outputs_get`
 //! with its dequantization on the float one, so not comparable across

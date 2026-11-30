@@ -14,16 +14,18 @@
 //! The steps [`Backend::run`] is made of, and the input mems
 //! ([`RknnBackend::bind_input`]), are public for the probe's `--infer`, which
 //! times them one by one; the NIF reaches the steps only through
-//! [`Backend::run`], never binds an input mem and never opens a
-//! [`Contexts`].
+//! [`Backend::run`], binds no input mem but the one the int8 path makes for
+//! itself, and never opens a [`Contexts`].
 //!
 //! The artifact folds its normalisation and quantisation in, so it takes the
 //! frame's own bytes ([`InputElement::U8Pixels`]), NHWC. Its outputs leave
 //! the NPU one of two ways, settled at open: as int8 codes in output mems the
 //! backend binds, which [`Tensors::get_i8`] lends and [`Tensors::get`]
-//! dequantizes on demand, when the model qualifies (`int8_outputs`), the mem
-//! entry points loaded and [`OutputPath::Float`] was not asked for; else as
-//! dequantized f32 from `rknn_outputs_get` (`want_float`). Either way
+//! dequantizes on demand, when the model qualifies (`int8_outputs`), its
+//! native input is packed, the mem entry points loaded and
+//! [`OutputPath::Float`] was not asked for — the frame then goes in through a
+//! bound input mem too; else as dequantized f32 from `rknn_outputs_get`
+//! (`want_float`), the frame through `rknn_inputs_set`. Either way
 //! [`Tensors::get`] serves f32, so nothing is listed in
 //! [`ModelIo::u8_outputs`].
 //!
@@ -248,8 +250,14 @@ struct OutputMeta {
 enum Fetch {
     /// `rknn_outputs_get` with `want_float`.
     Float,
-    /// The bound output mems, with each output's zero point and scale.
-    Int8(Vec<(i32, f32)>),
+    /// The bound output mems, with each output's zero point and scale, and
+    /// the input mem the frames are copied into: beside bound output mems a
+    /// frame must reach the run through a bound input mem, not
+    /// `rknn_inputs_set` (see [`int8_outputs`]).
+    Int8 {
+        quant: Vec<(i32, f32)>,
+        input: InputMem,
+    },
 }
 
 /// How an open may read a model's outputs.
@@ -286,8 +294,13 @@ pub struct RknnBackend {
     /// The native input attr, queried at the first use.
     native: Option<sys::TensorAttr>,
     /// The last [`RknnBackend::set_input`]'s tensor, whose bytes the runtime
-    /// was handed, until the next [`RknnBackend::infer`] takes it.
+    /// was handed or copied into the input mem, until the next
+    /// [`RknnBackend::infer`] takes it.
     held: Option<InputTensor>,
+    /// The input mem `rknn_set_io_mem` bound last, so a frame for
+    /// [`Fetch::Int8`]'s own mem rebinds it only after the probe bound
+    /// another.
+    bound_input: Option<InputMem>,
 }
 
 /// An input mem the backend created; it destroys every one before its
@@ -342,11 +355,30 @@ impl Backend for RknnBackend {
 }
 
 impl RknnBackend {
-    /// `rknn_inputs_set` with the frame's bytes. The API does not say the
-    /// runtime has copied them by the time it returns, so the backend holds
-    /// them until [`Self::infer`] takes them.
+    /// The frame's bytes to the runtime: on the int8 output path copied into
+    /// its input mem and synced to the device, as the P4-T4 spike handed
+    /// them, else through `rknn_inputs_set`. The API does not say the
+    /// runtime has copied them by the time `rknn_inputs_set` returns, so the
+    /// backend holds them until [`Self::infer`] takes them, either way.
     pub fn set_input(&mut self, mut input: InputTensor) -> Result<()> {
         let bytes = check_input(&mut input, self.input_size)?;
+        if let Fetch::Int8 { input: mem, .. } = self.fetch {
+            let ptr = self.mem(mem)?;
+            // SAFETY: a live descriptor; mems are destroyed only on drop.
+            let (virt, size) = unsafe { (ptr.as_ref().virt_addr, ptr.as_ref().size) };
+            // Checked at open: `virt` is non-null and `size` the packed
+            // input's, which `check_input` has just held `bytes` to.
+            debug_assert!(!virt.is_null() && size as usize >= bytes.len());
+            // SAFETY: the runtime's host mapping of the mem, at least
+            // `bytes.len()` long, which nothing else writes outside a run.
+            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), virt.cast::<u8>(), bytes.len()) };
+            self.sync_input(mem, MemSync::ToDevice)?;
+            if self.bound_input != Some(mem) {
+                self.bind_input(mem)?;
+            }
+            self.held = Some(input);
+            return Ok(());
+        }
         let (library, ctx) = (&self.session.library, self.session.ctx);
         let size = u32::try_from(bytes.len()).context("rknn input over 4 GiB")?;
         let mut set = sys::Input {
@@ -382,7 +414,7 @@ impl RknnBackend {
     /// device, or `rknn_outputs_get` with the buffers checked and released
     /// when the result drops.
     pub fn outputs(&mut self) -> Result<Box<dyn Tensors + '_>> {
-        if let Fetch::Int8(quant) = &self.fetch {
+        if let Fetch::Int8 { quant, .. } = &self.fetch {
             // Here, inside `run`, not in `get_i8`: the detector times `run`,
             // and without the sync the CPU can read the codes of an earlier
             // run (seen on the board by the P4-T4 spike).
@@ -572,19 +604,42 @@ impl RknnBackend {
             fetch: Fetch::Float,
             native: None,
             held: None,
+            bound_input: None,
         };
         let quant = int8_outputs(&attrs).filter(|_| path == OutputPath::Auto);
         match (quant, &backend.session.library.mem) {
-            (Some(quant), Ok(_)) => {
-                backend.bind_outputs(&attrs)?;
-                backend.fetch = Fetch::Int8(quant);
-            }
+            (Some(quant), Ok(_)) => match backend.packed_input() {
+                // Before any mem: the whole model then stays on the floats.
+                Err(e) => {
+                    cairn_detect::note!(
+                        "rknn: {e:#}, which the int8 outputs' input mem needs; they are \
+                         fetched as floats"
+                    );
+                }
+                Ok(_) => {
+                    let input = backend.bind_own_input()?;
+                    backend.bind_outputs(&attrs)?;
+                    backend.fetch = Fetch::Int8 { quant, input };
+                }
+            },
             (Some(_), Err(missing)) => {
                 cairn_detect::note!("rknn: {missing}; the int8 outputs are fetched as floats");
             }
             (None, _) => {}
         }
         Ok(backend)
+    }
+
+    /// [`Fetch::Int8`]'s input mem, made and bound. A mem without a host
+    /// mapping is refused: the frames are copied in through it.
+    fn bind_own_input(&mut self) -> Result<InputMem> {
+        let mem = self.create_input()?;
+        // SAFETY: a live descriptor; mems are destroyed only on drop.
+        if unsafe { self.mem(mem)?.as_ref() }.virt_addr.is_null() {
+            bail!("rknn_create_mem returned the input mem without a host mapping");
+        }
+        self.bind_input(mem)?;
+        Ok(mem)
     }
 
     /// An output mem per output, bound under its plain attr, NCHW INT8, which
@@ -635,7 +690,7 @@ impl RknnBackend {
     /// `rknn_outputs_get`.
     pub fn output_path(&self) -> &'static str {
         match self.fetch {
-            Fetch::Int8(_) => "int8",
+            Fetch::Int8 { .. } => "int8",
             Fetch::Float => "float",
         }
     }
@@ -757,7 +812,9 @@ impl RknnBackend {
         // during the call.
         check("rknn_set_io_mem", unsafe {
             (api.set_io_mem)(self.session.ctx, ptr.as_ptr(), &mut attr)
-        })
+        })?;
+        self.bound_input = Some(mem);
+        Ok(())
     }
 
     /// `rknn_mem_sync` of `mem`.
@@ -1022,10 +1079,15 @@ fn attr_dims(attr: &sys::TensorAttr) -> Result<&[u32]> {
 /// quantization). All or none, because the split decode takes all six int8
 /// or none.
 ///
-/// What runs then is not what the P4-T4 spike ran on the board: it bound an
-/// input mem too, where [`Backend::run`] hands the frame to
-/// `rknn_inputs_set` beside the bound output mems. That pairing, and
-/// `rknn_outputs_get` beside them, await a board run.
+/// Beside the bound output mems the frame goes in through a bound input mem
+/// ([`RknnBackend::set_input`]), as the P4-T4 spike handed it. Handed to
+/// `rknn_inputs_set` instead (librknnrt 2.3.2 on the RK3566, 2026-11-30),
+/// the output mems read back the same codes whatever the frame (v9-t 640
+/// and 640x384, by the probe's hashes), where an input mem bound from the
+/// slot, or one the runtime made, gave codes that follow it; and on v9-t,
+/// v9-s, v9-m, yolov8n and yolo26n every frame's codes stood up to 128
+/// steps from the float fetch's. `rknn_outputs_get` beside bound output
+/// mems has not run.
 fn int8_outputs(attrs: &[sys::TensorAttr]) -> Option<Vec<(i32, f32)>> {
     let int8 = |a: &sys::TensorAttr| {
         a.n_dims == 4
@@ -1363,8 +1425,12 @@ pub(crate) mod tests {
     static NULL_VIRT_AT: AtomicI32 = AtomicI32::new(-1);
     static SYNC_CODE: AtomicI32 = AtomicI32::new(0);
     static SET_IO_CODE: AtomicI32 = AtomicI32::new(0);
+    /// [`SET_IO_CODE`] for output bindings alone.
+    static SET_IO_OUTPUT_CODE: AtomicI32 = AtomicI32::new(0);
     static NEXT_FD: AtomicI32 = AtomicI32::new(0);
     static MEM_SHORT: AtomicU32 = AtomicU32::new(0);
+    /// The fd of the one mem `MEM_SHORT` applies to, -1 for every mem.
+    static MEM_SHORT_AT: AtomicI32 = AtomicI32::new(-1);
     /// Per context, for the tests that open more than one: `CALLS` cannot
     /// tell them apart.
     static BY_CTX: Mutex<Vec<(sys::Context, &str)>> = Mutex::new(Vec::new());
@@ -1380,6 +1446,8 @@ pub(crate) mod tests {
     static STUB_OUTPUTS: Mutex<Vec<sys::TensorAttr>> = Mutex::new(Vec::new());
     /// Every output mem `rknn_set_io_mem` bound and not yet destroyed.
     static BOUND: Mutex<Vec<Bound>> = Mutex::new(Vec::new());
+    /// Each context's bound input mem, by address, until destroyed.
+    static BOUND_INPUT: Mutex<BTreeMap<sys::Context, usize>> = Mutex::new(BTreeMap::new());
     /// What the last run wrote to each bound mem, by address, which only a
     /// sync from the device makes visible at its `virt_addr`.
     static DEVICE: Mutex<BTreeMap<usize, Vec<i8>>> = Mutex::new(BTreeMap::new());
@@ -1456,8 +1524,10 @@ pub(crate) mod tests {
         NULL_VIRT_AT.store(-1, SeqCst);
         SYNC_CODE.store(0, SeqCst);
         SET_IO_CODE.store(0, SeqCst);
+        SET_IO_OUTPUT_CODE.store(0, SeqCst);
         NEXT_FD.store(0, SeqCst);
         MEM_SHORT.store(0, SeqCst);
+        MEM_SHORT_AT.store(-1, SeqCst);
         BY_CTX.lock().unwrap().clear();
         RUN_THREADS.lock().unwrap().clear();
         LOADS.store(0, SeqCst);
@@ -1469,6 +1539,7 @@ pub(crate) mod tests {
         *ARRIVED.lock().unwrap() = 0;
         STUB_OUTPUTS.lock().unwrap().clear();
         BOUND.lock().unwrap().clear();
+        BOUND_INPUT.lock().unwrap().clear();
         DEVICE.lock().unwrap().clear();
         LIVE_MEMS.lock().unwrap().clear();
         DOUBLE_DESTROYS.store(0, SeqCst);
@@ -1638,12 +1709,29 @@ pub(crate) mod tests {
         }
         let code = RUN_CODE.load(SeqCst);
         if code == 0 {
-            let input = PER_CTX
-                .lock()
-                .unwrap()
-                .get(&ctx)
-                .map(|s| s.input.clone())
-                .unwrap_or_default();
+            // A bound input mem is read at its host buffer, which is what
+            // the run then answers, `rknn_outputs_get` included.
+            let from_mem = BOUND_INPUT.lock().unwrap().get(&ctx).map(|&mem| {
+                // SAFETY: a live `stub_mem` box and its host buffer.
+                let mem = unsafe { &*(mem as *const sys::TensorMem) };
+                // SAFETY: `virt_addr` holds `size` bytes.
+                unsafe { std::slice::from_raw_parts(mem.virt_addr.cast::<u8>(), mem.size as usize) }
+                    .to_vec()
+            });
+            let mut per_ctx = PER_CTX.lock().unwrap();
+            let state = per_ctx.entry(ctx).or_default();
+            if let Some(bytes) = &from_mem {
+                state.input = bytes.clone();
+            }
+            let input = state.input.clone();
+            drop(per_ctx);
+            // Observed with librknnrt 2.3.2 on the RK3566 (2026-11-30): a
+            // frame handed over by `rknn_inputs_set` beside bound output
+            // mems leaves those mems as they were, every frame the same
+            // codes, where a bound input mem gets them written.
+            if from_mem.is_none() {
+                return code;
+            }
             let outputs = reported_outputs();
             let bound: Vec<Bound> = BOUND.lock().unwrap().clone();
             for b in bound.iter().filter(|b| b.ctx == ctx) {
@@ -1727,7 +1815,13 @@ pub(crate) mod tests {
         }
         // SAFETY: null pointers and zeros are valid for every field.
         let mut mem: sys::TensorMem = unsafe { std::mem::zeroed() };
-        (mem.fd, mem.size) = (fd, size - MEM_SHORT.load(SeqCst));
+        let at = MEM_SHORT_AT.load(SeqCst);
+        let short = if at < 0 || at == fd {
+            MEM_SHORT.load(SeqCst)
+        } else {
+            0
+        };
+        (mem.fd, mem.size) = (fd, size - short);
         if NULL_VIRT_AT.load(SeqCst) != fd {
             let host: Box<[u8]> = vec![0; mem.size as usize].into();
             mem.virt_addr = Box::into_raw(host).cast();
@@ -1761,6 +1855,10 @@ pub(crate) mod tests {
         }
         DEVICE.lock().unwrap().remove(&(mem as usize));
         BOUND.lock().unwrap().retain(|b| b.mem != mem as usize);
+        BOUND_INPUT
+            .lock()
+            .unwrap()
+            .retain(|_, m| *m != mem as usize);
         // SAFETY: a live `stub_mem` box and its host buffer, freed once.
         let mem = unsafe { Box::from_raw(mem) };
         if !mem.virt_addr.is_null() {
@@ -1785,13 +1883,19 @@ pub(crate) mod tests {
             "rknn_set_io_mem {} {ty} {fmt} pt{} {}",
             mem_ref.fd, a.pass_through, a.size_with_stride
         ));
-        let code = SET_IO_CODE.load(SeqCst);
         // An output is told from the input by its name, as no attr field
         // says which it is.
         let name = c_text(&a.name);
         let output = reported_outputs()
             .iter()
             .position(|o| c_text(&o.name) == name);
+        let code = match (SET_IO_CODE.load(SeqCst), output) {
+            (0, Some(_)) => SET_IO_OUTPUT_CODE.load(SeqCst),
+            (code, _) => code,
+        };
+        if let (0, None) = (code, output) {
+            BOUND_INPUT.lock().unwrap().insert(ctx, mem as usize);
+        }
         if let (0, Some(output)) = (code, output) {
             BOUND.lock().unwrap().push(Bound {
                 ctx,
@@ -2133,6 +2237,8 @@ pub(crate) mod tests {
 
     fn split_model(outputs: Vec<sys::TensorAttr>) {
         *INPUT_HW.lock().unwrap() = [64, 64];
+        // Packed, as the int8 path's input mem needs.
+        NATIVE_SIZE.store(64 * 64 * 3, SeqCst);
         *STUB_OUTPUTS.lock().unwrap() = outputs;
     }
 
@@ -2177,16 +2283,21 @@ pub(crate) mod tests {
                 (PARENT, sys::TENSOR_INT8, sys::TENSOR_NCHW, 0)
             );
         }
-        // Each mem holds the larger of the attr's sizes.
+        // The input mem first, bound UINT8 NHWC; each output mem holds the
+        // larger of the attr's sizes.
         let sizes: Vec<_> = calls()
             .iter()
             .filter_map(|c| c.strip_prefix("rknn_create_mem ").map(str::to_string))
             .collect();
-        assert_eq!(sizes[2], "128 -> 2", "sum0: 64 codes, size_with_stride 128");
+        assert_eq!(sizes[0], "12288 -> 0", "the packed 64x64 input");
+        assert!(calls().contains(&"rknn_set_io_mem 0 UINT8 NHWC pt0 12288".to_string()));
+        assert_eq!(sizes[3], "128 -> 3", "sum0: 64 codes, size_with_stride 128");
 
         let bytes = split_bytes(3);
         let outputs = backend.run(split_frame(bytes.clone())).unwrap();
-        assert!(!calls().contains(&"rknn_outputs_get".to_string()));
+        for absent in ["rknn_outputs_get", "rknn_inputs_set"] {
+            assert!(!calls().contains(&absent.to_string()), "{absent}");
+        }
         for (k, name) in SPLIT.iter().enumerate() {
             let attr = split_outputs()[k];
             let codes = outputs.get_i8(name).unwrap().expect("not lent as int8");
@@ -2223,7 +2334,9 @@ pub(crate) mod tests {
                 .into_iter()
                 .filter(|c| c.starts_with("rknn_mem_sync"))
                 .collect();
-            let want: Vec<_> = (0..9).map(|fd| format!("rknn_mem_sync {fd} 2")).collect();
+            // The input mem to the device, then each output mem from it.
+            let mut want = vec!["rknn_mem_sync 0 1".to_string()];
+            want.extend((1..10).map(|fd| format!("rknn_mem_sync {fd} 2")));
             assert_eq!(syncs, want);
             for (k, name) in SPLIT.iter().enumerate() {
                 let codes = outputs.get_i8(name).unwrap().unwrap();
@@ -2351,12 +2464,15 @@ pub(crate) mod tests {
                     .iter()
                     .filter(|&&c| c == ctx)
                     .count(),
-                9
+                10,
+                "an input and nine output mems"
             );
         }
         let bound = BOUND.lock().unwrap().clone();
         let mems: BTreeSet<_> = bound.iter().map(|b| b.mem).collect();
         assert_eq!(mems.len(), 27, "a mem shared between contexts");
+        let inputs: BTreeSet<_> = BOUND_INPUT.lock().unwrap().values().copied().collect();
+        assert_eq!(inputs.len(), 3, "an input mem shared between contexts");
         for (i, backend) in contexts.all().iter_mut().enumerate() {
             let bytes = split_bytes(10 * i as u8);
             let outputs = backend.run(split_frame(bytes.clone())).unwrap();
@@ -2367,7 +2483,7 @@ pub(crate) mod tests {
         }
         drop(contexts);
         for ctx in ctxs {
-            assert_mems_destroyed_before(ctx, 9);
+            assert_mems_destroyed_before(ctx, 10);
         }
         assert!(LIVE_MEMS.lock().unwrap().is_empty());
         assert_eq!(DOUBLE_DESTROYS.load(SeqCst), 0);
@@ -2383,13 +2499,20 @@ pub(crate) mod tests {
 
         BY_CTX.lock().unwrap().clear();
         CREATE_NULL_AT.store(-1, SeqCst);
-        SET_IO_CODE.store(-5, SeqCst);
+        SET_IO_OUTPUT_CODE.store(-5, SeqCst);
         let msg = err(open_stub("unbound"));
         assert!(
             msg.contains("binding output \"box0\"") && msg.contains("returned -5"),
             "{msg}"
         );
-        assert_mems_destroyed_before(PARENT + 1, 1);
+        assert_mems_destroyed_before(PARENT + 1, 2);
+
+        // The input mem's own binding refused fails the open too.
+        BY_CTX.lock().unwrap().clear();
+        SET_IO_OUTPUT_CODE.store(0, SeqCst);
+        SET_IO_CODE.store(-5, SeqCst);
+        assert!(err(open_stub("input-unbound")).contains("rknn_set_io_mem returned -5"));
+        assert_mems_destroyed_before(PARENT + 2, 1);
 
         // A duplicate's own failure leaves its parent whole.
         BY_CTX.lock().unwrap().clear();
@@ -2399,7 +2522,7 @@ pub(crate) mod tests {
         assert!(err(parent.sibling()).contains("rknn_create_mem returned no mem"));
         assert_mems_destroyed_before(FIRST_DUP, 2);
         drop(parent);
-        assert_mems_destroyed_before(PARENT + 2, 9);
+        assert_mems_destroyed_before(PARENT + 3, 10);
         assert!(LIVE_MEMS.lock().unwrap().is_empty());
         assert_eq!(DOUBLE_DESTROYS.load(SeqCst), 0);
     }
@@ -2436,7 +2559,7 @@ pub(crate) mod tests {
         assert!(!calls().iter().any(|c| c.starts_with("rknn_create_mem")));
         assert_eq!(
             called_on("rknn_create_mem"),
-            [PARENT + 1; 9],
+            [PARENT + 1; 10],
             "only the auto open's"
         );
     }
@@ -2448,21 +2571,77 @@ pub(crate) mod tests {
         let _guard = stubs();
         split_model(split_outputs());
         MEM_SHORT.store(1, SeqCst);
+        MEM_SHORT_AT.store(1, SeqCst);
         let msg = err(open_stub("short-out"));
         assert!(
             msg.contains("returned a 4159-byte mem") && msg.contains("\"box0\", which needs 4160"),
             "{msg}"
         );
-        assert_mems_destroyed_before(PARENT, 1);
+        assert_mems_destroyed_before(PARENT, 2);
+
+        BY_CTX.lock().unwrap().clear();
+        MEM_SHORT_AT.store(NEXT_FD.load(SeqCst), SeqCst);
+        let msg = err(open_stub("short-in"));
+        assert!(
+            msg.contains("12287-byte mem for a 12288-byte input"),
+            "{msg}"
+        );
+        assert_mems_destroyed_before(PARENT + 1, 1);
 
         BY_CTX.lock().unwrap().clear();
         MEM_SHORT.store(0, SeqCst);
-        NULL_VIRT_AT.store(NEXT_FD.load(SeqCst) + 1, SeqCst);
+        NULL_VIRT_AT.store(NEXT_FD.load(SeqCst), SeqCst);
+        let msg = err(open_stub("unmapped-in"));
+        assert!(msg.contains("input mem without a host mapping"), "{msg}");
+        assert_mems_destroyed_before(PARENT + 2, 1);
+
+        BY_CTX.lock().unwrap().clear();
+        NULL_VIRT_AT.store(NEXT_FD.load(SeqCst) + 2, SeqCst);
         let msg = err(open_stub("unmapped"));
         assert!(msg.contains("at 0x0 for output \"cls0\""), "{msg}");
-        assert_mems_destroyed_before(PARENT + 1, 2);
+        assert_mems_destroyed_before(PARENT + 3, 3);
         assert!(LIVE_MEMS.lock().unwrap().is_empty());
         assert_eq!(DOUBLE_DESTROYS.load(SeqCst), 0);
+    }
+
+    /// A run after the probe bound an input mem of its own rebinds the
+    /// backend's, once, and answers the frame it was handed.
+    #[test]
+    fn a_run_rebinds_its_own_input_mem_after_another_was_bound() {
+        let _guard = stubs();
+        split_model(split_outputs());
+        let mut backend = open_stub("rebind").unwrap();
+        let other = backend.create_input().unwrap();
+        backend.bind_input(other).unwrap();
+        for seed in [6, 7] {
+            CALLS.lock().unwrap().clear();
+            let bytes = split_bytes(seed);
+            let outputs = backend.run(split_frame(bytes.clone())).unwrap();
+            let codes = outputs.get_i8("box1").unwrap().unwrap();
+            assert_eq!(codes.values, codes_of(&bytes, 3), "frame {seed}");
+            drop(outputs);
+            let binds = calls()
+                .iter()
+                .filter(|c| c.starts_with("rknn_set_io_mem 0 "))
+                .count();
+            assert_eq!(binds, usize::from(seed == 6), "frame {seed}");
+        }
+    }
+
+    /// The int8 path copies frames into a packed input mem, so a padded
+    /// native input keeps the whole model on the floats, no mem made.
+    #[test]
+    fn a_padded_native_input_keeps_a_split_head_on_the_floats() {
+        let _guard = stubs();
+        split_model(split_outputs());
+        NATIVE_W_STRIDE.store(80, SeqCst);
+        let mut backend = open_stub("padded").unwrap();
+        assert_eq!(backend.output_path(), "float");
+        assert!(!calls().iter().any(|c| c.starts_with("rknn_create_mem")));
+        let outputs = backend.run(split_frame(split_bytes(2))).unwrap();
+        assert!(outputs.get_i8("cls0").unwrap().is_none());
+        drop(outputs);
+        assert!(calls().contains(&"rknn_inputs_set".to_string()));
     }
 
     #[test]
@@ -2485,14 +2664,14 @@ pub(crate) mod tests {
         let _guard = stubs();
         split_model(split_outputs());
         let mut parent = open_stub("dup-bind").unwrap();
-        SET_IO_CODE.store(-5, SeqCst);
+        SET_IO_OUTPUT_CODE.store(-5, SeqCst);
         let msg = err(parent.sibling());
         assert!(
             msg.contains("duplicating the context") && msg.contains("binding output \"box0\""),
             "{msg}"
         );
-        assert_mems_destroyed_before(FIRST_DUP, 1);
-        SET_IO_CODE.store(0, SeqCst);
+        assert_mems_destroyed_before(FIRST_DUP, 2);
+        SET_IO_OUTPUT_CODE.store(0, SeqCst);
         let bytes = split_bytes(4);
         let outputs = parent.run(split_frame(bytes.clone())).unwrap();
         assert_eq!(
@@ -2501,7 +2680,7 @@ pub(crate) mod tests {
         );
         drop(outputs);
         drop(parent);
-        assert_mems_destroyed_before(PARENT, 9);
+        assert_mems_destroyed_before(PARENT, 10);
         assert_eq!(DOUBLE_DESTROYS.load(SeqCst), 0);
     }
 

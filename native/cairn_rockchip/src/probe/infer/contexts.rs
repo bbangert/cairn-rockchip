@@ -3,7 +3,8 @@
 //! every context runs one untimed pass of it, whose outputs it hashes, and
 //! then context 0 alone runs `--samples` timed passes: the baseline, measured
 //! as the threads are. Then one thread per context runs `--samples` passes,
-//! all let go together behind a gate. A pass is `rknn_inputs_set`,
+//! all let go together behind a gate. A pass is the backend's hand-over
+//! (`rknn_inputs_set`, or into its bound input mem on the int8 output path),
 //! `rknn_run` and the outputs' fetch (`rknn_outputs_get` and the release, or
 //! the output mems' sync). `ctx_total`'s `out` is
 //! context 0's hash, and a context's `agree` whether its own matches it.

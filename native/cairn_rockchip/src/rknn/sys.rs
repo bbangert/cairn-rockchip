@@ -8,8 +8,9 @@
 //! probe's `--infer` is its one caller here, and ran it on the board.
 //! [`MEM_SYNC_FROM_DEVICE`] on an output mem, and the NCHW INT8 output attr
 //! the backend binds one with, are what the P4-T4 spike (`v9fetch`) ran on
-//! the board, beside a bound input mem; the backend's own pairing, with
-//! `rknn_inputs_set`, has not run there yet.
+//! the board, beside a bound input mem, which the backend binds too:
+//! beside bound output mems, a frame handed to `rknn_inputs_set` reads back
+//! the same codes whatever the frame (`int8_outputs` in the backend).
 //!
 //! `rknn_dup_context`'s prototype is from Rockchip's public API description;
 //! the probe's `--context-mode dup` ran it on the board (librknnrt 2.3.2),

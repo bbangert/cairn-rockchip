@@ -63,7 +63,8 @@ cause. The add-on sets `devicetree: true` for it.
   governor as found, `schedutil`, the only governor recorded; it matters
   (below), and it is the host's to set, not this add-on's.
   `rknn_set_core_mask` is not bound: nothing would set it.
-- Frames in are copies. Input goes through `rknn_inputs_set`.
+- Frames in are copies. Input goes through `rknn_inputs_set`, except on
+  the int8 output path below, where it is copied into a bound input mem.
   Importing the scaler's dma-buf instead (`rknn_set_io_mem`) gave
   bit-identical outputs over 200 frames and needed no sync, but saved about
   1 ms a sample, some 2 %, so the shipped chain does not use it. Output comes
@@ -75,9 +76,12 @@ cause. The add-on sets `devicetree: true` for it.
   native layout is NC1HWC2, and the conversion to NCHW lands inside
   `rknn_run`: in the P4-T4 spike its p50 with bound NCHW mems against the
   float fetch was 44.06 against 43.47 ms for v9-t, 85.52 against 84.97 for
-  v9-s and 197.0 against 196.3 for v9-m. The spike bound an input mem too;
-  the backend's pairing, `rknn_inputs_set` beside bound output mems, has not
-  run on the board yet. `yolov8split` and `yolo26split`, whose INT8
+  v9-s and 197.0 against 196.3 for v9-m. The spike bound an input mem too,
+  and so does the backend: with the frame handed to `rknn_inputs_set`
+  instead, the output mems read back the same codes whatever the frame
+  (v9-t, librknnrt 2.3.2, 2026-11-30), and every split head tried
+  disagreed with the float fetch on every frame.
+  `yolov8split` and `yolo26split`, whose INT8
   artifacts are such heads, take this path as well; their `:proven` verdicts
   were measured through the float fetch, before it existed. yolox's 3-D
   output, read natively, came back at cosine 0.05 under every layout tried
