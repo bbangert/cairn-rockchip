@@ -521,9 +521,11 @@ calibration.
 | v9-s 320 | 23.7 | 3.6 | 37.7 | 41.9 |
 | v9-m 640 | 196.3 | 10.1 | 4.8 | 5.0 |
 
-- The fetch is `rknn_outputs_get` handing the head's tensors over as
-  float: 3.5 to 10.5 ms a pass where YOLOX takes under 1. The decode after it
-  is not in these numbers, and neither is in the three-context column.
+- The fetch here was `rknn_outputs_get` handing the head's tensors over as
+  float: 3.5 to 10.5 ms a pass where YOLOX takes under 1. The backend now
+  reads a split head from output mems as int8 instead (`docs/npu-rknn.md`),
+  which this table does not measure. The decode after the fetch is not in
+  these numbers, and neither is in the three-context column.
 - v9-s 640 costs the NPU what yolox_s 640 does, v9-t 640 half of it, v9-m
   2.4 times.
 
@@ -559,9 +561,11 @@ builds, not the pinned rungs.
   `m1.log`, `m2.log` and `m3.log`; `tab.py` prints those a line per record.
 - `zcin.py` and `zc.py` try zero-copy I/O through `rknn_create_mem` and
   `rknn_set_io_mem`. A zero-copy input gives the outputs `rknn_inputs_set`
-  gives, at cosine 1.000 (`zcin.log`). A zero-copy output does not: `zc.py`
-  read the native buffer back at cosine 0.05 under every layout it tried
-  (`zc.log`), so nothing here shows how to read one.
+  gives, at cosine 1.000 (`zcin.log`). A zero-copy output did not: `zc.py`
+  read yolox_s's native 3-D output (format reported undefined) back at
+  cosine 0.05 under every layout it tried (`zc.log`). The backend's int8
+  path reads a split head's 4-D outputs another way, bound under an NCHW
+  INT8 attr and synced from the device; nothing here tries that.
 - `coco_acc.py` is the board half of `board_coco.py` (YOLOv9 above): frames
   in, the split head's float outputs out in chunks, a rerun resuming where
   the last stopped. It prints one unprefixed JSON line and keeps no log

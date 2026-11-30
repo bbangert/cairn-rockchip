@@ -4,10 +4,13 @@
 //! `offset_of!` assertions. Rockchip's header is not in the repo and is
 //! never to be copied in.
 //!
-//! No board script declares the prototype of `rknn_create_mem_from_fd`, and
-//! `zc.py` passes [`MEM_SYNC_FROM_DEVICE`]'s value only for an output mem;
-//! the probe's `--infer` is the one caller of either here, and ran both on
-//! the board.
+//! No board script declares the prototype of `rknn_create_mem_from_fd`; the
+//! probe's `--infer` is its one caller here, and ran it on the board.
+//! [`MEM_SYNC_FROM_DEVICE`] on an output mem, and the NCHW INT8 output attr
+//! the backend binds one with, are what the P4-T4 spike (`v9fetch`) ran on
+//! the board, beside a bound input mem, which the backend binds too:
+//! beside bound output mems, a frame handed to `rknn_inputs_set` reads back
+//! the same codes whatever the frame (`int8_outputs` in the backend).
 //!
 //! `rknn_dup_context`'s prototype is from Rockchip's public API description;
 //! the probe's `--context-mode dup` ran it on the board (librknnrt 2.3.2),
@@ -38,6 +41,12 @@ pub const TENSOR_UINT8: c_int = 3;
 pub const TENSOR_NCHW: c_int = 0;
 pub const TENSOR_NHWC: c_int = 1;
 
+/// `rknn_tensor_attr.qnt_type` for a per-tensor zero point and scale:
+/// `RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC`, third in the 2.3.2 header's enum, and
+/// what librknnrt 2.3.2 reported (`qnt=2`) for every output of the YOLOv9
+/// split heads on the board.
+pub const TENSOR_QNT_AFFINE_ASYMMETRIC: c_int = 2;
+
 pub const QUERY_IN_OUT_NUM: c_int = 0;
 pub const QUERY_INPUT_ATTR: c_int = 1;
 pub const QUERY_OUTPUT_ATTR: c_int = 2;
@@ -45,7 +54,7 @@ pub const QUERY_SDK_VERSION: c_int = 5;
 pub const QUERY_NATIVE_INPUT_ATTR: c_int = 8;
 
 /// `rknn_mem_sync` directions. The probe's `--infer --sync` ran both on an
-/// input mem on the board.
+/// input mem on the board; the backend syncs its output mems from the device.
 pub const MEM_SYNC_TO_DEVICE: c_int = 1;
 pub const MEM_SYNC_FROM_DEVICE: c_int = 2;
 
@@ -244,8 +253,9 @@ type MemSyncFn = unsafe extern "C" fn(Context, *mut TensorMem, c_int) -> c_int;
 /// doc).
 type DupContextFn = unsafe extern "C" fn(*mut Context, *mut Context) -> c_int;
 
-/// The input-mem entry points, loaded as a set apart from the required ones:
-/// a runtime without them still opens and runs by copy.
+/// The mem entry points, loaded as a set apart from the required ones: a
+/// runtime without them still opens and runs by copy, its outputs fetched as
+/// floats.
 #[derive(Clone)]
 pub struct MemApi {
     pub(super) create_mem: CreateMemFn,

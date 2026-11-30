@@ -72,15 +72,16 @@ board NIF did not load.
 
 ## Which families convert
 
-`yolox`, `yolov8split` and `yolo26split` converted to INT8 with rknn-toolkit2
-2.3.2, ran on the RK3566 NPU and detected. A profile pairing `rknn` with any
-other family is refused unless it declares `experimental: true`, and then
-loads with a warning that gives the same reason:
+`yolox`, `yolov8split`, `yolov9split` and `yolo26split` converted to INT8
+with rknn-toolkit2 2.3.2, ran on the RK3566 NPU and detected. A profile
+pairing `rknn` with any other family is refused unless it declares
+`experimental: true`, and then loads with a warning that gives the same
+reason:
 
 - **The stock whole head** (`yolov8` and its row: `yolov9`, `yolo11`,
   `yolo26`) carries pixel-range boxes and 0..1 scores in one tensor. INT8
   gives a tensor one scale, which zeroes the scores: yolov8, yolo11 and
-  yolo26 converted and detected nothing in the toolkit's simulator (yolov9
+  yolo26 converted and detected nothing in the toolkit's simulator (yolov9's
   was not tried). For a v8, v11 or 26 model, export the split head and
   name `yolov8split` (or `yolo26split`) instead.
 - **The end-to-end head** (`yolov10`), measured on yolo26's export of it:
