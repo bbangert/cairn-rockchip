@@ -1424,6 +1424,8 @@ pub(crate) mod tests {
     /// The fd of the one mem made with a null `virt_addr`, -1 for none.
     static NULL_VIRT_AT: AtomicI32 = AtomicI32::new(-1);
     static SYNC_CODE: AtomicI32 = AtomicI32::new(0);
+    /// The sync mode [`SYNC_CODE`] applies to, -1 for both directions.
+    static SYNC_FAIL_MODE: AtomicI32 = AtomicI32::new(-1);
     static SET_IO_CODE: AtomicI32 = AtomicI32::new(0);
     /// [`SET_IO_CODE`] for output bindings alone.
     static SET_IO_OUTPUT_CODE: AtomicI32 = AtomicI32::new(0);
@@ -1523,6 +1525,7 @@ pub(crate) mod tests {
         CREATE_NULL_AT.store(-1, SeqCst);
         NULL_VIRT_AT.store(-1, SeqCst);
         SYNC_CODE.store(0, SeqCst);
+        SYNC_FAIL_MODE.store(-1, SeqCst);
         SET_IO_CODE.store(0, SeqCst);
         SET_IO_OUTPUT_CODE.store(0, SeqCst);
         NEXT_FD.store(0, SeqCst);
@@ -1919,7 +1922,8 @@ pub(crate) mod tests {
         let mem_ref = unsafe { &*mem };
         call(format!("rknn_mem_sync {} {mode}", mem_ref.fd));
         let code = SYNC_CODE.load(SeqCst);
-        if code != 0 {
+        let only = SYNC_FAIL_MODE.load(SeqCst);
+        if code != 0 && (only < 0 || only == mode) {
             return code;
         }
         if mode == sys::MEM_SYNC_FROM_DEVICE {
@@ -2644,14 +2648,41 @@ pub(crate) mod tests {
         assert!(calls().contains(&"rknn_inputs_set".to_string()));
     }
 
+    /// The two errors read alike, so the call log says which sync failed.
     #[test]
     fn a_failed_output_sync_fails_the_run_and_the_next_run_recovers() {
         let _guard = stubs();
         split_model(split_outputs());
         let mut backend = open_stub("sync-fail").unwrap();
         SYNC_CODE.store(-1, SeqCst);
+        SYNC_FAIL_MODE.store(sys::MEM_SYNC_FROM_DEVICE, SeqCst);
+        CALLS.lock().unwrap().clear();
         let msg = err(backend.run(split_frame(split_bytes(1))));
         assert!(msg.contains("rknn_mem_sync returned -1"), "{msg}");
+        let log = calls();
+        let run_at = log.iter().position(|c| c == "rknn_run").expect("ran");
+        assert_eq!(log[run_at + 1], "rknn_mem_sync 1 2", "{log:?}");
+        assert_eq!(log.len(), run_at + 2, "{log:?}");
+        SYNC_CODE.store(0, SeqCst);
+        let bytes = split_bytes(2);
+        let outputs = backend.run(split_frame(bytes.clone())).unwrap();
+        let codes = outputs.get_i8("box2").unwrap().unwrap();
+        assert_eq!(codes.values, codes_of(&bytes, 6));
+    }
+
+    #[test]
+    fn a_failed_input_sync_fails_the_run_before_it_starts_and_the_next_run_recovers() {
+        let _guard = stubs();
+        split_model(split_outputs());
+        let mut backend = open_stub("in-sync-fail").unwrap();
+        SYNC_CODE.store(-1, SeqCst);
+        SYNC_FAIL_MODE.store(sys::MEM_SYNC_TO_DEVICE, SeqCst);
+        CALLS.lock().unwrap().clear();
+        let msg = err(backend.run(split_frame(split_bytes(1))));
+        assert!(msg.contains("rknn_mem_sync returned -1"), "{msg}");
+        let log = calls();
+        assert!(!log.contains(&"rknn_run".to_string()), "{log:?}");
+        assert_eq!(log.last().unwrap(), "rknn_mem_sync 0 1", "{log:?}");
         SYNC_CODE.store(0, SeqCst);
         let bytes = split_bytes(2);
         let outputs = backend.run(split_frame(bytes.clone())).unwrap();
