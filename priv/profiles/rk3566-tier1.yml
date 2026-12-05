@@ -1,5 +1,6 @@
-# Rockchip RK3566 (HA Green): four MIT YOLOv9 rungs and yolox_s, INT8 for
-# the NPU (rknn-toolkit2 2.3.2, tools/rknn-export). No release carries them:
+# Rockchip RK3566 (HA Green): four YOLOv9 rungs exported from
+# MultimediaTechLab/YOLO, and yolox_s, INT8 for the NPU (rknn-toolkit2
+# 2.3.2, tools/rknn-export). No release carries them:
 # the artifact store fetches each from its `url:` at first start and the
 # rung is usable once the file hashes to its `sha256:`. While one is
 # missing, a config whose cameras run this profile is refused, naming it.
