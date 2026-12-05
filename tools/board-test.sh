@@ -87,7 +87,8 @@ unset MIX_ENV
 manifest=$(cat "$work/board/board.manifest")
 contract=$(sed -n 's/^{contract, \([0-9]*\)}\.$/\1/p' <<<"$manifest")
 grep -qxF "{board, 'Elixir.Cairn.Rockchip.Board'}." <<<"$manifest" || fail "manifest: $manifest"
-for f in priv/native/libcairn_rockchip.so priv/profiles/rk3566-tier1.yml; do
+for f in priv/native/libcairn_rockchip.so priv/profiles/rk3566-tier1.yml \
+  priv/profiles/rk3566-tier1-yolox.yml; do
   compgen -G "$work/board/lib/cairn_rockchip-*/$f" >/dev/null || fail "the directory lacks $f"
 done
 say "PASS: board directory: $(ls "$work/board/lib" | paste -sd" "), contract $contract"
@@ -113,7 +114,7 @@ export CAIRN_CONFIG=$work/cairn.yml CAIRN_DATA_DIR=$work/data RELEASE_TMP=$work/
 export PORT=${PORT:-4099} RELEASE_NODE=cairn_rockchip_board RELEASE_COOKIE=rockchip-board-test
 export ERL_CRASH_DUMP=$work/tmp/erl_crash.dump CAIRN_BOARD_DIR=$work/board
 # The artifact store off: with it on, the boot would download librknnrt and
-# the profile's two rungs, which nothing here can run.
+# the profiles' rungs and twins, which nothing here can run.
 export ELIXIR_ERL_OPTIONS="-cairn artifacts false"
 unset PHX_SERVER
 cd "$work/run"
