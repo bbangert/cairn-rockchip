@@ -59,9 +59,10 @@ cause. The add-on sets `devicetree: true` for it.
   (`rknn/sys.rs`, written against the 2.3.2 API); rknpu2-rs is not used. No
   async and no batching — one inference at a time per context. Contexts of
   one model do overlap (measured, below); Cairn's engine holds three. No
-  perf-mode API equivalent to QNN's. Every budget was taken at the CPU
-  governor as found, `schedutil`, the only governor recorded; it matters
-  (below), and it is the host's to set, not this add-on's.
+  perf-mode API equivalent to QNN's. `rk3566-tier1-yolox`'s budgets were
+  taken at the CPU governor as found, `schedutil`, and `rk3566-tier1`'s at
+  `performance`; the governor matters (below), and it is the host's to set,
+  not this add-on's.
   `rknn_set_core_mask` is not bound: nothing would set it.
 - Frames in are copies. Input goes through `rknn_inputs_set`, except on
   the int8 output path below, where it is copied into a bound input mem.
@@ -93,7 +94,7 @@ cause. The add-on sets `devicetree: true` for it.
     thirteen with two. At fourteen with two, and at thirteen, fourteen and
     sixteen with three, no decoder replaces a sample, so the engine takes
     every one offered, but up to six cameras' samplers come 2-4 short of 552
-    in the 300 s window. The engine runs three contexts and `rk3566-tier1` budgets six
+    in the 300 s window. The engine runs three contexts and `rk3566-tier1-yolox` budgets six
     and thirteen at the loader's 1.875/s floor rate, 11.25 and 24.375.
     A third to just over half of each pass is CPU time in the calling
     thread, and one context leaves the NPU 40-51 % busy at saturation
@@ -103,6 +104,16 @@ cause. The add-on sets `devicetree: true` for it.
     two 300 s cells under `schedutil` and held one 120 s cell under
     `performance`
     ([`docs/evidence/rk3566-capacity-20261126.md`](evidence/rk3566-capacity-20261126.md)).
+  - rk3566, the YOLOv9 ladder (`rk3566-tier1`): at three contexts,
+    `performance` and 2 fps, with the split heads on the int8 output path,
+    the most cameras clean in two 300 s cells are v9-m 640 two, v9-s 640
+    six, yolox_s 640 seven, v9-t 640 eleven, and v9-t 640×384 sixteen, the
+    most the run drove (no miss measured). Each miss came where the
+    cameras' demand passed the rung's bare three-context pass rate. INT8
+    COCO AP in the simulator is 50.82 / 46.18 / 37.90 for m / s / t at 640
+    and 35.51 at 640×384; on 500 images the board matched the simulator
+    for the three 640 rungs
+    ([`docs/evidence/rk3566-yolov9-20261205.md`](evidence/rk3566-yolov9-20261205.md)).
   - rk3576 (6 TOPS, INT4-capable): not measured. No profile ships for it.
 - **Preprocessing: no Rust crate for RGA** (Rockchip's 2D accelerator for
   resize/color-convert, librga C API, dma_fd zero-copy), so the crate
