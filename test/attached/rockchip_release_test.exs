@@ -125,55 +125,179 @@ defmodule Cairn.RockchipReleaseTest do
     assert Enum.sort(Map.keys(contracts)) == Enum.sort(Profile.contracts())
   end
 
-  @rungs [
+  @v9_url "https://github.com/bbangert/cairn-models/releases/download/rk3566-yolov9-1/"
+  @yolox_url "https://github.com/bbangert/cairn-nvr/releases/download/models-rk3566-1/"
+
+  # {sha256, file, own family, twin, input_size, budget}. A twin is a baked
+  # path, or the {sha256, file} the store fetches.
+  @ladder [
+    {"818de1e1fb35cc926120072d6293824ed376233987a3784e872dd9ce705c9972", "yolov9_m_640_i8.rknn",
+     nil,
+     {"bd3721696008a7926733cd2acaf3891db107fb3f746d9d088dd701e3a036bf96", "yolov9_m_640.onnx"},
+     640, 3.75},
+    {"bde9b5161157e3c3b553151d05f41d12c1db54fb65d39fc7f43284b51b323c55", "yolov9_s_640_i8.rknn",
+     nil,
+     {"cb0df642b54f5ff738d17d51208027aa5ed4df40be66bccc43bd4adcefc0baa5", "yolov9_s_640.onnx"},
+     640, 11.25},
     {"c61524bca75d6f5df3fd255c8f27b5eaca544c94cbd05d4ce835a82a48733282", "yolox_s_640_i8.rknn",
-     "models/yolox_s.onnx", 640, 11.25},
-    {"832df464bc84259d8d612bb7e9d4f6dd8573acb94f9847e051cce4c438c78304", "yolox_tiny_416_i8.rknn",
-     "models/yolox_tiny.onnx", 416, 24.375}
+     "yolox", "models/yolox_s.onnx", 640, 13.125},
+    {"473e124391b35086982345694b477b709d687e640afd8cf475ec5e67f8add8ae", "yolov9_t_640_i8.rknn",
+     nil,
+     {"774f969eed6930830400e5297441066c8a1d3f120810670fb9b07fca8ee489d5", "yolov9_t_640.onnx"},
+     640, 20.625},
+    {"c58256dfc09f20cddafb1e97f6dc6127d83a0a41453a4e3c3de2de2416894409",
+     "yolov9_t_640x384_i8.rknn", nil,
+     {"3aa47d41705a1dce2879b39fa7ad40a9e042d6303f737fdc398f2a09ffd9d1c3",
+      "yolov9_t_640x384.onnx"}, "640x384", 30.0}
   ]
 
-  test "rk3566-tier1: two fetched Apache rungs with their twins, and the store's set" do
-    assert {:ok, config, []} = Config.from_map(%{"data_dir" => "tmp/cfg_test"})
-    profile = config.profiles["rk3566-tier1"]
-    assert %{tier: 1, experimental: true, backend: "rknn", decoder: "rkmpp"} = profile
-    assert profile.supported_cameras == 13
-    url = "https://github.com/bbangert/cairn-nvr/releases/download/models-rk3566-1/"
-    assert length(profile.model_ladder) == length(@rungs)
+  @yolox_ladder [
+    {"c61524bca75d6f5df3fd255c8f27b5eaca544c94cbd05d4ce835a82a48733282", "yolox_s_640_i8.rknn",
+     nil, "models/yolox_s.onnx", 640, 11.25},
+    {"832df464bc84259d8d612bb7e9d4f6dd8573acb94f9847e051cce4c438c78304", "yolox_tiny_416_i8.rknn",
+     nil, "models/yolox_tiny.onnx", 416, 24.375}
+  ]
 
-    for {rung, {sha256, file, twin, size, budget}} <- Enum.zip(profile.model_ladder, @rungs) do
-      assert %{sha256: ^sha256, model: %{"onnx" => ^twin}, input_size: ^size} = rung
-      assert rung.url == url <> file
+  defp url("yolox" <> _ = file), do: @yolox_url <> file
+  defp url(file), do: @v9_url <> file
+
+  defp assert_ladder(profile, rungs) do
+    assert length(profile.model_ladder) == length(rungs)
+
+    for {rung, {sha256, file, family, twin, size, budget}} <-
+          Enum.zip(profile.model_ladder, rungs) do
+      assert %{sha256: ^sha256, model_profile: ^family, input_size: ^size, pack: nil} = rung
       assert rung.engine_budget == budget
-      assert rung.pack == nil
+      assert rung.url == url(file)
+
+      case twin do
+        {twin_sha256, twin_file} ->
+          assert %{model: model, twin_sha256: ^twin_sha256} = rung
+          assert model == %{}
+          assert rung.twin_url == url(twin_file)
+
+        path ->
+          assert %{model: %{"onnx" => ^path}, twin_sha256: nil, twin_url: nil} = rung
+      end
     end
+  end
+
+  defp release_profile(name) do
+    assert {:ok, config, []} = Config.from_map(%{"data_dir" => "tmp/cfg_test"})
+    config.profiles[name]
+  end
+
+  test "rk3566-tier1: the YOLOv9 ladder with yolox_s inside it, fetched with its twins" do
+    profile = release_profile("rk3566-tier1")
+
+    assert %{tier: 1, experimental: true, backend: "rknn", decoder: "rkmpp"} = profile
+    assert profile.model_profile == "yolov9split"
+    assert profile.supported_cameras == 16
+    assert_ladder(profile, @ladder)
+  end
+
+  test "rk3566-tier1-yolox: the YOLOX ladder rk3566-tier1 was" do
+    profile = release_profile("rk3566-tier1-yolox")
+
+    assert %{tier: 1, experimental: true, backend: "rknn", decoder: "rkmpp"} = profile
+    assert profile.model_profile == "yolox"
+    assert profile.supported_cameras == 13
+    assert_ladder(profile, @yolox_ladder)
+  end
+
+  # yolox_s is in both profiles, and is fetched once.
+  test "the store's set is every file both profiles fetch, each once" do
+    expected =
+      for {sha256, file, _family, twin, _size, _budget} <- @yolox_ladder ++ @ladder,
+          entry <- [{sha256, file, false} | fetched_twin(twin)],
+          uniq: true,
+          do: entry
 
     entries = Profile.fetch_entries(Config.release_profile_dirs())
 
-    assert Enum.map(entries, &{&1.sha256, &1.name}) ==
-             Enum.map(@rungs, &{elem(&1, 0), elem(&1, 1)})
+    assert Enum.sort(Enum.map(entries, &{&1.sha256, &1.name, &1.twin})) == Enum.sort(expected)
   end
 
-  test "rk3566-tier1 runs on the store's files, and is refused while one is missing" do
-    verified = fn _sha256 -> {:ok, @stub_rknn} end
+  defp fetched_twin({sha256, file}), do: [{sha256, file, true}]
+  defp fetched_twin(_path), do: []
 
-    assert {:ok, config, _warnings} =
-             Config.from_map(map("rk3566-tier1", []), artifact: verified)
+  # Every fetched file as its own path, so the resolved rung reads off the
+  # native config.
+  defp store do
+    dir = Path.join(System.tmp_dir!(), "cairn_rk_store_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf(dir) end)
 
-    assert {:ok, %{model: @stub_rknn, cpu_twin: "models/yolox_s.onnx", input_size: 640}} =
-             Config.native_model_config(config)
+    for %{sha256: sha256, twin: twin?} <- Profile.fetch_entries(Config.release_profile_dirs()) do
+      File.cp!(if(twin?, do: @stub_onnx, else: @stub_rknn), Path.join(dir, sha256))
+    end
 
-    [{tiny416, _, _, _, _}] = tl(@rungs)
+    {dir, fn sha256 -> {:ok, Path.join(dir, sha256)} end}
+  end
+
+  defp fleet(profile, n) do
+    cameras =
+      for i <- 1..n, do: %{"id" => "cam_#{i}", "rtsp_url" => "rtsp://h/#{i}", "plugin" => "det"}
+
+    %{map(profile, []) | "cameras" => cameras}
+  end
+
+  test "rk3566-tier1 runs the first rung the fleet fits, on the store's files" do
+    {dir, verified} = store()
+
+    for {cameras, rung} <- [{2, 1}, {3, 2}, {6, 2}, {7, 3}, {11, 4}, {12, 5}, {16, 5}] do
+      {sha256, _file, family, twin, size, _budget} = Enum.at(@ladder, rung - 1)
+
+      twin =
+        case twin do
+          {twin_sha256, _twin_file} -> Path.join(dir, twin_sha256)
+          path -> path
+        end
+
+      assert {:ok, config, _warnings} =
+               Config.from_map(fleet("rk3566-tier1", cameras), artifact: verified)
+
+      assert {:ok, native} = Config.native_model_config(config)
+
+      assert %{model: model, cpu_twin: ^twin, input_size: ^size, model_profile: profile} = native
+      assert model == Path.join(dir, sha256), "#{cameras} cameras"
+      assert profile == (family || "yolov9split")
+    end
+
+    assert {:error, [error]} = Config.from_map(fleet("rk3566-tier1", 17), artifact: verified)
+    assert error =~ "17 cameras exceed supported_cameras 16"
+  end
+
+  test "rk3566-tier1 is refused while a rung is missing, and warns while a twin is" do
+    {_dir, verified} = store()
+    {rect, _, _, {rect_twin, _}, _, _} = List.last(@ladder)
+    {_, _, _, {m_twin, _}, _, _} = hd(@ladder)
 
     state = fn sha256 ->
-      if sha256 == tiny416, do: {:missing, "timeout"}, else: verified.(sha256)
+      if sha256 == rect, do: {:missing, "timeout"}, else: verified.(sha256)
     end
 
     assert {:error, [error]} = Config.from_map(map("rk3566-tier1", []), artifact: state)
 
     assert error ==
-             "plugin det: profile rk3566-tier1 needs yolox_tiny_416_i8.rknn (ladder rung 2), " <>
+             "plugin det: profile rk3566-tier1 needs yolov9_t_640x384_i8.rknn (ladder rung 5), " <>
                "not downloaded yet: the last fetch failed: timeout — the download is retried " <>
                "until it succeeds; no camera can run on this group before then"
+
+    # A missing twin only costs the resolved rung's health baseline.
+    state = fn sha256 ->
+      if sha256 in [m_twin, rect_twin], do: {:missing, "timeout"}, else: verified.(sha256)
+    end
+
+    assert {:ok, config, warnings} = Config.from_map(map("rk3566-tier1", []), artifact: state)
+    assert {:ok, native} = Config.native_model_config(config)
+    refute Map.has_key?(native, :cpu_twin)
+
+    assert Enum.filter(warnings, &(&1 =~ "CPU twin")) == [
+             "profile rk3566-tier1: CPU twin yolov9_m_640.onnx, not downloaded yet: the last " <>
+               "fetch failed: timeout — rknn will load and detect, but its health cannot be " <>
+               "judged against the CPU until it is"
+           ]
   end
 
   # Rule 2 of the capability table, which needs rknn on the menu.
