@@ -1,0 +1,330 @@
+//! `--selftest`: each hardware step on its own, one `PASS`/`FAIL` line each
+//! with its timing, every library error verbatim. A failed step skips only
+//! the steps that need what it would have made.
+
+use std::path::Path;
+use std::sync::mpsc::channel;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, ensure, Context as _, Result};
+use serde_json::json;
+
+use crate::board::dma::DmaHeap;
+use crate::board::mpp::{Frame, MppDecoder, Put};
+use crate::card::{letterbox_crop, region_crop, Crop, Hw, Job, Pool};
+use crate::geometry::{round_to, Row};
+use crate::rga::{Picture, Rect, Rga, RGB888};
+use crate::rknn3::{Card, InputMode};
+use crate::run::{picture, split_aus, MotionBlit};
+use crate::Opts;
+
+fn step<T>(failed: &mut usize, name: &str, f: impl FnOnce() -> Result<(T, String)>) -> Option<T> {
+    let t = Instant::now();
+    match f() {
+        Ok((v, detail)) => {
+            println!(
+                "PASS {name} ({:.1} ms): {detail}",
+                t.elapsed().as_secs_f64() * 1e3
+            );
+            Some(v)
+        }
+        Err(e) => {
+            println!("FAIL {name}: {e:#}");
+            *failed += 1;
+            None
+        }
+    }
+}
+
+fn per_ms(t: Instant, n: usize) -> f64 {
+    round_to(t.elapsed().as_secs_f64() * 1e3 / n.max(1) as f64, 3)
+}
+
+fn rows_text(rows: &[Row]) -> String {
+    let top: Vec<_> = rows
+        .iter()
+        .take(5)
+        .map(|r| r.map(|v| round_to(f64::from(v), 2)))
+        .collect();
+    format!(
+        "{} rows (score, class, x1, y1, x2, y2), top {}",
+        rows.len(),
+        json!(top)
+    )
+}
+
+fn full(side: u32) -> Rect {
+    Rect {
+        x: 0,
+        y: 0,
+        width: side as i32,
+        height: side as i32,
+    }
+}
+
+/// The first `n` pictures of the file, flat out; the last is kept.
+fn decode(file: &Path, n: usize) -> Result<(Frame, String)> {
+    let data = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let aus = split_aus(&data);
+    let mut dec = MppDecoder::open()?;
+    let (t, mut got, mut last) = (Instant::now(), 0, None);
+    for (i, au) in aus.iter().enumerate() {
+        let since = Instant::now();
+        while dec.put(&data[au.clone()], i as i64)? == Put::Full {
+            ensure!(
+                since.elapsed() < Duration::from_secs(5),
+                "MPP stayed full at AU {i}"
+            );
+            thread::sleep(Duration::from_millis(1));
+            while let Some(f) = dec.next_frame()? {
+                (got, last) = (got + 1, Some(f));
+            }
+        }
+        while let Some(f) = dec.next_frame()? {
+            (got, last) = (got + 1, Some(f));
+        }
+        if got >= n {
+            break;
+        }
+    }
+    let Some(frame) = last else {
+        bail!("no picture from {} AUs ({:?})", aus.len(), dec.stats());
+    };
+    let (g, secs) = (frame.geometry(), t.elapsed().as_secs_f64());
+    let detail = format!(
+        "{got} pictures in {:.0} ms ({:.0} fps); {g:?}; nv12 {}; full range {}; {:?}",
+        secs * 1e3,
+        got as f64 / secs,
+        frame.is_nv12(),
+        frame.is_full_range(),
+        dec.stats()
+    );
+    Ok((frame, detail))
+}
+
+/// Ten blits into a heap buffer of `side`, read back: each channel's mean.
+fn blit_rgb(rga: &Rga, heap: &DmaHeap, p: &Picture, crop: Crop, side: u32) -> Result<String> {
+    let buf = heap.alloc(side as usize * side as usize * 3)?;
+    let target = rga.import(buf.fd(), [side, side, side, side], RGB888)?;
+    rga.fill(&target, full(side), crop.pad)?;
+    let t = Instant::now();
+    for _ in 0..10 {
+        rga.blit(p, crop.src, &target, crop.dst)?;
+    }
+    let per = per_ms(t, 10);
+    let (mean, varied) = buf.read(|b| {
+        let mut sum = [0u64; 3];
+        for px in b.as_chunks::<3>().0 {
+            for (s, &v) in sum.iter_mut().zip(px) {
+                *s += u64::from(v);
+            }
+        }
+        let n = (b.len() / 3) as f64;
+        (
+            sum.map(|s| round_to(s as f64 / n, 1)),
+            b.iter().any(|&v| v != b[0]),
+        )
+    })?;
+    ensure!(varied, "the {side}x{side} output is one value: {mean:?}");
+    Ok(format!(
+        "{:?} -> {:?}: {per} ms/blit, mean RGB {mean:?}",
+        crop.src, crop.dst
+    ))
+}
+
+/// One context on core 0 with `mode`'s input, the crop blitted in, six runs
+/// that must agree. Returns the rows and the ms per run after the first.
+fn one_context(
+    hw: &Hw,
+    heap: &DmaHeap,
+    model: &Path,
+    p: &Picture,
+    crop: Crop,
+    mode: InputMode,
+) -> Result<((Vec<Row>, f64), String)> {
+    let mut card = Card::open(hw.lib, model, 0x01)?;
+    let info = card.info();
+    let (bound, _) = card.bind(&hw.rga, heap, mode)?;
+    let target = card.target.as_ref().context("no input target")?;
+    hw.rga.fill(target, full(card.side), 0)?;
+    hw.rga.blit(p, crop.src, target, crop.dst)?;
+    let first = Instant::now();
+    let rows = card.run()?;
+    let first_ms = per_ms(first, 1);
+    let t = Instant::now();
+    for _ in 0..5 {
+        ensure!(
+            card.run()? == rows,
+            "the same input gave other rows on a later run"
+        );
+    }
+    let per = per_ms(t, 5);
+    let detail = format!(
+        "{} bound; first run {first_ms} ms, then {per} ms/run; {}; {info}",
+        bound.name(),
+        rows_text(&rows)
+    );
+    Ok(((rows, per), detail))
+}
+
+/// A square of twice the model's side at the picture's centre.
+fn centre(p: &Picture, side: u32) -> [f64; 4] {
+    let s = f64::from(2 * side).min(f64::from(p.height));
+    let (x, y) = (
+        ((f64::from(p.width) - s) / 2.0).floor(),
+        ((f64::from(p.height) - s) / 2.0).floor(),
+    );
+    [x, y, x + s, y + s]
+}
+
+/// `n` jobs on each pool at once, all answered: the rows of each pool's
+/// jobs and the wall time.
+fn parallel(p: &Picture, work: &[(&Pool, Crop, usize)]) -> Result<(Vec<Vec<Vec<Row>>>, f64)> {
+    let (reply, done) = channel();
+    let t = Instant::now();
+    let mut index = 0;
+    for &(pool, crop, n) in work {
+        for _ in 0..n {
+            pool.submit(Job {
+                index,
+                picture: *p,
+                crop,
+                reply: reply.clone(),
+            })?;
+            index += 1;
+        }
+    }
+    drop(reply);
+    let mut rows = vec![Vec::new(); index];
+    let mut errors = Vec::new();
+    for d in done {
+        match d.rows {
+            Ok(r) => rows[d.index] = r,
+            Err(e) => errors.push(format!("{e:#}")),
+        }
+    }
+    ensure!(errors.is_empty(), "{}", errors.join("; "));
+    let secs = t.elapsed().as_secs_f64();
+    let mut split = Vec::new();
+    for &(_, _, n) in work {
+        split.push(rows.drain(..n).collect());
+    }
+    Ok((split, secs))
+}
+
+pub fn selftest(o: &Opts) -> Result<bool> {
+    let mut failed = 0;
+    let hw = step(&mut failed, "libraries", || {
+        let hw = crate::hw(o)?;
+        Ok((hw, "librknn3_api and librga loaded".into()))
+    });
+    let heap = step(&mut failed, "dma-heap", || {
+        Ok((DmaHeap::open(&o.heap)?, o.heap.display().to_string()))
+    });
+    let frame = step(&mut failed, "mpp decode", || {
+        decode(&o.input, o.selftest_frames)
+    });
+    let p = frame.as_ref().and_then(|f| {
+        step(&mut failed, "mpp picture", || {
+            picture(f).map(|p| (p, format!("{p:?}")))
+        })
+    });
+    let (Some(hw), Some(heap), Some(p)) = (hw, heap, p) else {
+        println!("SKIP the RGA and card steps: they need the libraries, the heap and a picture");
+        return Ok(false);
+    };
+    let rga = hw.rga;
+    let (w, h) = (f64::from(p.width), f64::from(p.height));
+    step(&mut failed, "rga motion blit", || {
+        let shape = (p.height as usize, p.width as usize);
+        let blit = MotionBlit::new(&rga, &heap, shape)?;
+        let t = Instant::now();
+        let mut luma = Vec::new();
+        for _ in 0..10 {
+            luma = blit.luma(&rga, &p)?;
+        }
+        let per = per_ms(t, 10);
+        let (lo, hi) = (luma.iter().min(), luma.iter().max());
+        ensure!(lo != hi, "the luma is one value: {lo:?}");
+        let mean = luma.iter().map(|&v| f64::from(v)).sum::<f64>() / luma.len() as f64;
+        let size = crate::motion::size_for(shape);
+        Ok((
+            (),
+            format!("{size:?} luma: {per} ms/blit, min {lo:?} mean {mean:.1} max {hi:?}"),
+        ))
+    });
+    let crop = region_crop(centre(&p, 320), w, h, 320).0;
+    step(&mut failed, "rga crop blit 320", || {
+        Ok(((), blit_rgb(&rga, &heap, &p, crop, 320)?))
+    });
+    let lb = letterbox_crop(w, h, 640).0;
+    step(&mut failed, "rga letterbox blit 640", || {
+        Ok(((), blit_rgb(&rga, &heap, &p, lb, 640)?))
+    });
+    // Copy first: the other bindings' rows are checked against its.
+    let (mut reference, mut one_ms) = (None::<Vec<Row>>, None);
+    for mode in [InputMode::Copy, InputMode::FromFd, InputMode::MemFd] {
+        let got = step(
+            &mut failed,
+            &format!("card context 0x01, input {}", mode.name()),
+            || {
+                let ((rows, per), detail) = one_context(&hw, &heap, &o.model, &p, crop, mode)?;
+                let same = reference.as_ref().map(|r| *r == rows);
+                Ok((
+                    (rows, per),
+                    format!("rows identical to copy's: {same:?}; {detail}"),
+                ))
+            },
+        );
+        if let Some((rows, per)) = got {
+            reference.get_or_insert(rows);
+            one_ms.get_or_insert(per);
+        }
+    }
+    let n = o.selftest_passes;
+    let region = step(
+        &mut failed,
+        &format!("card {} contexts in parallel", o.masks.len()),
+        || {
+            let pool = Pool::open("region", &hw, &o.model, &o.masks)?;
+            let jobs = n * o.masks.len();
+            let (rows, secs) = parallel(&p, &[(&pool, crop, jobs)])?;
+            let rate = jobs as f64 / secs;
+            let same = rows[0].iter().all(|r| *r == rows[0][0]);
+            let x = one_ms.map(|m| round_to(rate * m / 1e3, 2));
+            let detail = format!(
+            "{jobs} passes in {:.0} ms = {rate:.1} passes/s (x{x:?} of one context); identical rows: {same}; {}",
+            secs * 1e3,
+            pool.report()
+        );
+            Ok((pool, detail))
+        },
+    );
+    if let (Some(model), Some(region)) = (&o.full_model, &region) {
+        step(
+            &mut failed,
+            &format!(
+                "full model on {:#04x?} beside the region contexts",
+                o.full_masks
+            ),
+            || {
+                let full = Pool::open("full", &hw, model, &o.full_masks)?;
+                let lb = letterbox_crop(w, h, full.side).0;
+                let jobs = n * o.full_masks.len();
+                let (rows, secs) =
+                    parallel(&p, &[(&full, lb, jobs), (region, crop, n * o.masks.len())])?;
+                let detail = format!(
+                    "{jobs} full and {} region passes in {:.0} ms; full {}; {}",
+                    rows[1].len(),
+                    secs * 1e3,
+                    rows_text(&rows[0][0]),
+                    full.report()
+                );
+                Ok(((), detail))
+            },
+        );
+    }
+    println!("{failed} step(s) failed");
+    Ok(failed == 0)
+}

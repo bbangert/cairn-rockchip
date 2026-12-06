@@ -1,0 +1,4 @@
+# The board build: a C cross-linker is all this crate needs, since every
+# vendor library is opened at run time.
+[target.aarch64-unknown-linux-gnu]
+linker = "aarch64-linux-gnu-gcc"

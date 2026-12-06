@@ -1,0 +1,24 @@
+[package]
+name = "cairn-region-probe"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+
+# A test tool, apart from `cairn_rockchip`: that crate links core's
+# `cairn-detect`, whose FFmpeg binding needs an arm64 FFmpeg to cross-link,
+# and this binary needs none of it. It borrows the MPP binding and the
+# dma-heap buffers from there by path (`src/hw.rs`).
+[[bin]]
+name = "region-probe"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+libc = "0.2"
+libloading = "0.8"
+serde_json = "1.0"
+
+[profile.release]
+lto = "thin"
+strip = true
