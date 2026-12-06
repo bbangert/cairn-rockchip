@@ -106,9 +106,10 @@ cause. The add-on sets `devicetree: true` for it.
     ([`docs/evidence/rk3566-capacity-20261126.md`](evidence/rk3566-capacity-20261126.md)).
   - rk3566, the YOLOv9 ladder (`rk3566-tier1`): at three contexts,
     `performance` and 2 fps, with the split heads on the int8 output path,
-    the most cameras clean in two 300 s cells are v9-m 640 two, v9-s 640
-    six, yolox_s 640 seven, v9-t 640 eleven, and v9-t 640×384 sixteen, the
-    most the run drove (no miss measured). Each miss came where the
+    the most cameras that each read all 552 samples in two 300 s cells are
+    v9-m 640 two, v9-s 640 six, yolox_s 640 seven, v9-t 640 eleven, and
+    v9-t 640×384 fifteen; at 640×384 no decoder replaced a sample through
+    eighteen, and nineteen missed. Each miss came where the
     cameras' demand passed the rung's bare three-context pass rate. INT8
     COCO AP in the simulator is 50.82 / 46.18 / 37.90 for m / s / t at 640
     and 35.51 at 640×384; on 500 images the board matched the simulator

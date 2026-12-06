@@ -266,9 +266,12 @@ venv/bin/python -I parity.py yolox_s_640_i8 yolox
 
 ## YOLOv9 (MIT)
 
-YOLOv9-t, -s and -m come from `MultimediaTechLab/YOLO`, the MIT-licensed
-rewrite, never from the GPL-3.0 original or an AGPL package, so what is
-built from them is MIT. Nothing fetched for this path enters git.
+YOLOv9-t, -s and -m come from `MultimediaTechLab/YOLO`, the rewrite whose
+repository states the MIT licence, never from the GPL-3.0 original or an
+AGPL package. Upstream states no licence for the checkpoints; the
+[cairn-models](https://github.com/bbangert/cairn-models) README's
+provenance note records what is known. Nothing fetched for this path
+enters git.
 
 **Sources.** `sources.lock` pins the repo at one commit, the three release
 checkpoints by bytes and sha256, and COCO val2017 (both archives, the
@@ -541,8 +544,10 @@ that canvas, simulator. Every op on the NPU.
 
 - 2.3 AP under the square 640 for 27 ms of NPU time against 43. COCO is
   mostly 4:3, which a 640x384 canvas shrinks more than it would 16:9
-  footage, so this is a floor for camera footage. These builds were not run
-  on the board.
+  footage, so this is a floor for camera footage. None of these builds was
+  scored on the board; the mmse one is the shipped rung, which ran in the
+  pipeline cells of
+  [`docs/evidence/rk3566-yolov9-20261205.md`](../../docs/evidence/rk3566-yolov9-20261205.md).
 
 ## board/
 

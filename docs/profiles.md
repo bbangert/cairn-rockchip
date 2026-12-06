@@ -126,7 +126,7 @@ the files:
 
 | profile | backend | rate | stages | notes |
 |---|---|---|---|---|
-| `rk3566-tier1` | `rknn` | derived per rung | none (tier 1) | five fetched rungs, best accuracy first: YOLOv9-m, -s at 640, yolox_s at 640, YOLOv9-t at 640 and at 640×384; the YOLOv9 rungs' CPU twins fetched, yolox_s's baked; `decoder: rkmpp`; claims 16 cameras, a lower bound; boundary-measured at three contexts ([`docs/evidence/rk3566-yolov9-20261205.md`](evidence/rk3566-yolov9-20261205.md)) |
+| `rk3566-tier1` | `rknn` | derived per rung | none (tier 1) | five fetched rungs, best accuracy first: YOLOv9-m, -s at 640, yolox_s at 640, YOLOv9-t at 640 and at 640×384; the YOLOv9 rungs' CPU twins fetched, yolox_s's baked; `decoder: rkmpp`; claims 15 cameras; boundary-measured at three contexts ([`docs/evidence/rk3566-yolov9-20261205.md`](evidence/rk3566-yolov9-20261205.md)) |
 | `rk3566-tier1-yolox` | `rknn` | derived per rung | none (tier 1) | the YOLOX ladder that was `rk3566-tier1` before the YOLOv9 one: two fetched Apache YOLOX rungs with baked CPU twins, `decoder: rkmpp`, claims 13 cameras; yolox_s at three contexts and yolox_tiny at two ([`docs/evidence/rk3566-capacity-20261126.md`](evidence/rk3566-capacity-20261126.md)) |
 
 Both are `experimental: true` because `rknn` has not proven out in soak: a
