@@ -1,22 +1,28 @@
-//! The run: an H.264 Annex-B file through MPP, every access unit decoded,
-//! frames sampled at `--fps` of the stream's timeline (display order at
-//! `--src-fps`), each sampled frame through the pipeline on the hardware,
-//! one JSON line per frame and the prototype's summary at the end, with the
-//! process's CPU time beside the wall time.
+//! The run: H.264 Annex-B through MPP, every access unit decoded, sampled
+//! pictures through the pipeline on the hardware, one JSON line per frame and
+//! the prototype's summary at the end, with the process's CPU time.
+//!
+//! A file is paced by its own timeline: pictures sampled at `--fps` of
+//! `--src-fps` (display order), fed flat out or held to real time. A live
+//! stream (stdin or a FIFO) is its own clock: every AU that has arrived is
+//! decoded, only the newest picture is kept, and it is processed once
+//! `1/--fps` has passed since the last; so a slow frame makes the next skip
+//! to the newest picture instead of a backlog growing.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{BufWriter, Write as _};
-use std::ops::Range;
+use std::io::{BufWriter, Read as _, Write as _};
 use std::path::Path;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context as _, Result};
 use serde_json::{json, Map, Value};
 
+use crate::annexb::{split, Splitter};
 use crate::board::dma::{DmaBuf, DmaHeap};
-use crate::board::mpp::{Frame, MppDecoder, Put};
+use crate::board::mpp::{Frame, Geometry, MppDecoder, Put};
 use crate::card::{collect, letterbox_crop, region_crop, Job, Pool};
 use crate::geometry::{percentile, round_to};
 use crate::motion::size_for;
@@ -35,36 +41,6 @@ const STAGES: [&str; 7] = [
     "detect",
     "track",
 ];
-
-/// Access units by H.264's first-NAL rules, as `cairn_rockchip`'s probe
-/// splits them: an AUD, an SEI/SPS/PPS after a VCL NAL, or a slice with
-/// `first_mb_in_slice` 0 after one starts the next.
-pub fn split_aus(data: &[u8]) -> Vec<Range<usize>> {
-    let mut aus: Vec<Range<usize>> = Vec::new();
-    let (mut seen_vcl, mut i) = (false, 0);
-    while i + 3 < data.len() {
-        if data[i..i + 3] != [0, 0, 1] {
-            i += 1;
-            continue;
-        }
-        let at = if i > 0 && data[i - 1] == 0 { i - 1 } else { i };
-        let header = i + 3;
-        i = header;
-        let ty = data[header] & 0x1f;
-        let vcl = ty == 1 || ty == 5;
-        let first_slice = data.get(header + 1).is_some_and(|b| b & 0x80 != 0);
-        if aus.is_empty() || ty == 9 || (seen_vcl && (matches!(ty, 6..=8) || (vcl && first_slice)))
-        {
-            if let Some(last) = aus.last_mut() {
-                last.end = at;
-            }
-            aus.push(at..data.len());
-            seen_vcl = false;
-        }
-        seen_vcl |= vcl;
-    }
-    aus
-}
 
 /// User and system CPU seconds of the whole process, all threads.
 pub fn cpu_seconds() -> (f64, f64) {
@@ -150,32 +126,63 @@ impl MotionBlit {
     }
 }
 
+/// Why a run stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Eof,
+    MaxFrames,
+    Duration,
+    Stall,
+}
+
+/// Per label: distinct track ids, and present object-frames moving and
+/// stationary.
+type Labels = BTreeMap<&'static str, (BTreeSet<u64>, u64, u64)>;
+
 struct State<'a> {
     opts: &'a Opts,
     rga: Rga,
     heap: DmaHeap,
     region: &'a Pool,
     full: Option<&'a Pool>,
-    pipeline: Option<(Pipeline, Option<MotionBlit>)>,
+    pipeline: Option<(Pipeline, Option<MotionBlit>, Geometry)>,
     shown: u64,
     k: usize,
     next_t: f64,
     started: Instant,
     last: Instant,
+    /// Process CPU (user, system) when the last frame's record was made.
+    cpu_mark: (f64, f64),
     out: Option<BufWriter<File>>,
     recs: Vec<Value>,
+    labels: Labels,
+    /// The status interval's start: when, frames, region passes, CPU.
+    interval: (Instant, usize, f64, f64),
+}
+
+fn cpu_total(c: (f64, f64)) -> f64 {
+    c.0 + c.1
 }
 
 impl State<'_> {
-    fn done(&self) -> bool {
-        self.opts.max_frames > 0 && self.k >= self.opts.max_frames
+    fn done(&self) -> Option<End> {
+        if self.opts.max_frames > 0 && self.k >= self.opts.max_frames {
+            return Some(End::MaxFrames);
+        }
+        let over = self
+            .opts
+            .duration
+            .is_some_and(|d| self.started.elapsed().as_secs_f64() >= d);
+        over.then_some(End::Duration)
     }
 
+    /// A file's picture: processed when it is the next sample of the
+    /// stream's timeline.
     fn frame(&mut self, frame: Frame) -> Result<()> {
         let i = self.shown;
         self.shown += 1;
         let t = i as f64 / self.opts.src_fps;
-        if self.done() || t + 1e-9 < self.next_t {
+        if self.done().is_some() || t + 1e-9 < self.next_t {
             return Ok(());
         }
         let decode = self.last.elapsed().as_secs_f64() * 1e3;
@@ -185,39 +192,37 @@ impl State<'_> {
         }
         let rec = self.process(&frame, t, i, decode)?;
         drop(frame);
-        if let Some(out) = &mut self.out {
-            writeln!(out, "{rec}")?;
-        }
-        if !self.opts.quiet && self.k.is_multiple_of(25) {
-            eprintln!(
-                "frame {}: {} regions + {} full, {} dets, {} ms",
-                self.k,
-                rec["n_region_passes"],
-                rec["n_full_passes"],
-                rec["detections"].as_array().map_or(0, Vec::len),
-                STAGES
-                    .iter()
-                    .filter(|&&s| s != "crop")
-                    .filter_map(|s| rec["ms"][s].as_f64())
-                    .sum::<f64>()
-                    .round()
-            );
-        }
-        self.recs.push(json!({
-            "n_region_passes": rec["n_region_passes"], "n_full_passes": rec["n_full_passes"],
-            "overflow": rec["overflow"], "regions": rec["regions"], "ms": rec["ms"],
-        }));
-        self.k += 1;
+        self.record(rec)?;
         self.next_t += 1.0 / self.opts.fps;
-        self.last = Instant::now();
+        Ok(())
+    }
+
+    fn drain(&mut self, dec: &mut MppDecoder) -> Result<()> {
+        while self.done().is_none() {
+            match dec.next_frame()? {
+                Some(frame) => self.frame(frame)?,
+                None => return Ok(()),
+            }
+        }
         Ok(())
     }
 
     fn process(&mut self, frame: &Frame, t: f64, i: u64, decode: f64) -> Result<Value> {
+        let cpu_before = cpu_seconds();
         let p = picture(frame)?;
+        let g = frame.geometry();
         let shape = (p.height as usize, p.width as usize);
         let (w, h) = (f64::from(p.width), f64::from(p.height));
-        if self.pipeline.is_none() {
+        if let Some((_, _, first)) = &self.pipeline {
+            ensure!(
+                (first.width, first.height) == (g.width, g.height),
+                "the stream changed resolution from {}x{} to {}x{} at picture {i}; this tool runs one resolution, restart it",
+                first.width,
+                first.height,
+                g.width,
+                g.height
+            );
+        } else {
             let mut cfg = self.opts.config.clone();
             cfg.region_size = self.region.side as usize;
             cfg.full_size = self.full.map_or(self.region.side, |f| f.side) as usize;
@@ -226,15 +231,15 @@ impl State<'_> {
                 .wants_motion()
                 .then(|| MotionBlit::new(&self.rga, &self.heap, shape))
                 .transpose()?;
-            self.pipeline = Some((pl, blit));
+            self.pipeline = Some((pl, blit, g));
         }
-        let Some((pl, blit)) = self.pipeline.as_mut() else {
+        let Some((pl, blit, _)) = self.pipeline.as_mut() else {
             bail!("no pipeline");
         };
         let clock = Instant::now();
         let lap = || clock.elapsed().as_secs_f64() * 1e3;
         let mut ms = Map::new();
-        ms.insert("decode".into(), decode.into());
+        ms.insert("decode".into(), round_to(decode, 3).into());
         let t0 = lap();
         let luma = match blit.as_mut() {
             Some(b) => Some(b.luma(&self.rga, &self.heap, &p)?.0),
@@ -262,21 +267,18 @@ impl State<'_> {
             .enumerate()
             .map(|(j, (r, _))| {
                 let (crop, m) = region_crop(*r, w, h, self.region.side);
-                self.region
-                    .submit(Job {
-                        index: j + 1,
-                        picture: p,
-                        crop,
-                        reply: reply.clone(),
-                    })
-                    .map(|()| m)
+                let job = Job {
+                    index: j + 1,
+                    picture: p,
+                    crop,
+                    reply: reply.clone(),
+                };
+                self.region.submit(job).map(|()| m)
             })
             .collect::<Result<_>>()?;
         drop(reply);
         let mut rows = vec![None; maps.len() + 1];
         let (mut crop_ms, mut card_ms) = (0.0, 0.0);
-        // Every job answers before any error is raised: until then the
-        // contexts may still be reading the frame this call holds.
         let n = maps.len() + usize::from(full_map.is_some());
         let pools: Vec<&Pool> = [Some(self.region), self.full]
             .into_iter()
@@ -316,21 +318,84 @@ impl State<'_> {
         }
         rec["ms"] = Value::Object(ms);
         rec["src_frame"] = i.into();
+        let cpu = cpu_seconds();
+        rec["cpu_process_ms"] = round_to((cpu_total(cpu) - cpu_total(cpu_before)) * 1e3, 3).into();
         Ok(rec)
     }
 
-    fn drain(&mut self, dec: &mut MppDecoder) -> Result<()> {
-        while !self.done() {
-            match dec.next_frame()? {
-                Some(frame) => self.frame(frame)?,
-                None => return Ok(()),
+    /// The frame's line, its share of the summary, and the status line when
+    /// one is due. `cpu_ms` is all the process's CPU since the last record:
+    /// this frame's processing and the decoding and reading before it.
+    fn record(&mut self, mut rec: Value) -> Result<()> {
+        let cpu = cpu_seconds();
+        rec["cpu_ms"] = round_to((cpu_total(cpu) - cpu_total(self.cpu_mark)) * 1e3, 3).into();
+        self.cpu_mark = cpu;
+        if let Some(out) = &mut self.out {
+            writeln!(out, "{rec}")?;
+        }
+        let tracked = rec["tracked"].as_array().cloned().unwrap_or_default();
+        for o in tracked.iter().filter(|o| o["present"] == true) {
+            let label = crate::coco::name(o["class_id"].as_i64().unwrap_or(-1) as i32);
+            let e = self.labels.entry(label).or_default();
+            e.0.extend(o["id"].as_u64());
+            if o["stationary"] == true {
+                e.2 += 1;
+            } else {
+                e.1 += 1;
             }
+        }
+        if !self.opts.quiet && self.k.is_multiple_of(25) {
+            eprintln!(
+                "frame {}: {} regions + {} full, {} dets, {} ms",
+                self.k,
+                rec["n_region_passes"],
+                rec["n_full_passes"],
+                rec["detections"].as_array().map_or(0, Vec::len),
+                STAGES
+                    .iter()
+                    .filter(|&&s| s != "crop")
+                    .filter_map(|s| rec["ms"][s].as_f64())
+                    .sum::<f64>()
+                    .round()
+            );
+        }
+        self.recs.push(json!({
+            "n_region_passes": rec["n_region_passes"], "n_full_passes": rec["n_full_passes"],
+            "overflow": rec["overflow"], "regions": rec["regions"], "ms": rec["ms"],
+            "n_motion": rec["n_motion"], "cpu_ms": rec["cpu_ms"], "cpu_process_ms": rec["cpu_process_ms"],
+        }));
+        self.k += 1;
+        self.last = Instant::now();
+        let (since, k0, passes0, cpu0) = self.interval;
+        if since.elapsed() >= self.opts.status {
+            let n = self.k - k0;
+            let passes: f64 = self
+                .recs
+                .iter()
+                .map(|r| r["n_region_passes"].as_f64().unwrap_or(0.0))
+                .sum();
+            let mut present: BTreeMap<&str, usize> = BTreeMap::new();
+            for o in tracked.iter().filter(|o| o["present"] == true) {
+                *present
+                    .entry(crate::coco::name(
+                        o["class_id"].as_i64().unwrap_or(-1) as i32
+                    ))
+                    .or_default() += 1;
+            }
+            let wall = since.elapsed().as_secs_f64();
+            eprintln!(
+                "status {:.0} s: {n} frames in {wall:.0} s, {:.2} regions/frame, tracked now {present:?}, {:.2} cores busy",
+                self.started.elapsed().as_secs_f64(),
+                (passes - passes0) / n.max(1) as f64,
+                (cpu_total(cpu) - cpu0) / wall
+            );
+            self.interval = (Instant::now(), self.k, passes, cpu_total(cpu));
         }
         Ok(())
     }
 }
 
-fn summary(s: &State, wall: f64, cpu: (f64, f64), dec: &MppDecoder) -> Value {
+fn summary(s: &State, wall: f64, cpu: (f64, f64), dec: &MppDecoder, end: End) -> Value {
     let recs = &s.recs;
     let n = recs.len().max(1) as f64;
     let num = |r: &Value, k: &str| r[k].as_f64().unwrap_or(0.0);
@@ -347,12 +412,10 @@ fn summary(s: &State, wall: f64, cpu: (f64, f64), dec: &MppDecoder) -> Value {
             round_to(percentile(v, 95.0), 3).into()
         }
     };
+    let ms = |r: &Value, st: &str| r["ms"][st].as_f64().unwrap_or(0.0);
     let mut stage = Map::new();
     for st in STAGES.iter().chain(["card"].iter()) {
-        let v: Vec<f64> = recs
-            .iter()
-            .map(|r| r["ms"][st].as_f64().unwrap_or(0.0))
-            .collect();
+        let v: Vec<f64> = recs.iter().map(|r| ms(r, st)).collect();
         stage.insert((*st).into(), json!({"mean": mean(&v), "p95": p95(&v)}));
     }
     let frame_ms: Vec<f64> = recs
@@ -361,7 +424,7 @@ fn summary(s: &State, wall: f64, cpu: (f64, f64), dec: &MppDecoder) -> Value {
             STAGES
                 .iter()
                 .filter(|&&st| st != "crop")
-                .map(|st| r["ms"][st].as_f64().unwrap_or(0.0))
+                .map(|st| ms(r, st))
                 .sum()
         })
         .collect();
@@ -380,45 +443,228 @@ fn summary(s: &State, wall: f64, cpu: (f64, f64), dec: &MppDecoder) -> Value {
             )
         })
         .collect();
+    let by_motion = |moving: bool| {
+        let part: Vec<&Value> = recs
+            .iter()
+            .filter(|r| (num(r, "n_motion") > 0.0) == moving)
+            .collect();
+        let k = part.len().max(1) as f64;
+        let sum = |key: &str| part.iter().map(|r| num(r, key)).sum::<f64>();
+        json!({
+            "frames": part.len(), "cpu_ms_sum": round_to(sum("cpu_ms"), 1),
+            "cpu_ms_mean": round_to(sum("cpu_ms") / k, 2), "cpu_process_ms_mean": round_to(sum("cpu_process_ms") / k, 2),
+            "card_ms_mean": round_to(part.iter().map(|r| ms(r, "card")).sum::<f64>() / k, 2),
+        })
+    };
+    let labels: Map<String, Value> = s
+        .labels
+        .iter()
+        .map(|(l, (ids, moving, still))| {
+            ((*l).into(), json!({"distinct_tracked": ids.len(), "object_frames_moving": moving, "object_frames_stationary": still}))
+        })
+        .collect();
+    let contexts = s.region.len() + s.full.map_or(0, Pool::len);
+    let card_ms: f64 = recs.iter().map(|r| ms(r, "card")).sum();
     let stats = dec.stats();
     let o = s.opts;
     json!({
-        "source": o.input.file_name().map(|f| f.to_string_lossy().into_owned()),
-        "mode": o.mode_name, "startup": o.startup_name, "cap": o.config.cap, "pace": if o.realtime { "realtime" } else { "max" },
-        "frames": recs.len(), "wall_s": round_to(wall, 2),
-        "fps_achieved": round_to(recs.len() as f64 / wall, 2),
+        "source": if o.live { Some("live".to_string()) } else { o.input.file_name().map(|f| f.to_string_lossy().into_owned()) },
+        "live": o.live, "end": format!("{end:?}").to_lowercase(),
+        "mode": o.mode_name, "startup": o.startup_name, "cap": o.config.cap,
+        "pace": if o.live { "arrival" } else if o.realtime { "realtime" } else { "max" },
+        "region_side": s.region.side, "region_head": s.region.head(),
+        "frames": recs.len(), "frames_processed": recs.len(), "pictures_decoded": stats.frames,
+        "wall_s": round_to(wall, 2), "fps_achieved": round_to(recs.len() as f64 / wall, 2),
         "regions_per_frame_mean": mean(&rp), "regions_per_frame_p95": p95(&rp),
         "zero_region_frames_share": share(&|i| rp[i] == 0.0),
         "zero_pass_frames_share": share(&|i| rp[i] + fp[i] == 0.0),
         "region_passes_per_frame": mean(&rp), "full_passes_per_frame": mean(&fp),
         "passes_per_frame": round_to((rp.iter().sum::<f64>() + fp.iter().sum::<f64>()) / n, 3),
+        "card_busy_share": round_to(card_ms / (wall * 1e3 * contexts.max(1) as f64), 4),
         "overflow_frames": recs.iter().filter(|r| r["overflow"] == true).count(),
         "kinds_per_frame": kinds, "stage_ms": stage,
         "frame_ms": {"mean": mean(&frame_ms), "p95": p95(&frame_ms)},
         "cpu_s_process": round_to(cpu.0 + cpu.1, 2), "cpu_s_user": round_to(cpu.0, 2), "cpu_s_system": round_to(cpu.1, 2),
         "cpu_ms_per_frame": round_to((cpu.0 + cpu.1) * 1e3 / n, 2),
-        "cpu_cores_busy": round_to((cpu.0 + cpu.1) / wall, 2),
+        "cpu_cores_busy": round_to((cpu.0 + cpu.1) / wall, 3),
+        "by_motion": {"with_motion": by_motion(true), "without_motion": by_motion(false)},
+        "labels": labels,
         "decoder": {"aus_accepted": stats.accepted, "frames": stats.frames, "input_full": stats.input_full,
-                    "errinfo": stats.errinfo, "discarded": stats.discarded, "frames_shown": s.shown},
+                    "errinfo": stats.errinfo, "discarded": stats.discarded, "info_changes": stats.info_changes,
+                    "frames_shown": s.shown},
         "backends": {"region": s.region.report(), "full": s.full.map(Pool::report)},
     })
 }
 
-pub fn run(o: &Opts) -> Result<()> {
+/// One AU into MPP; while MPP is full, its pictures are taken by `take`.
+fn put(
+    dec: &mut MppDecoder,
+    au: &[u8],
+    pts: i64,
+    take: &mut dyn FnMut(&mut MppDecoder) -> Result<()>,
+) -> Result<()> {
+    let mut since = Instant::now();
+    while dec.put(au, pts)? == Put::Full {
+        let busy = Instant::now();
+        take(dec)?;
+        since += busy.elapsed();
+        ensure!(
+            since.elapsed() < DEADLINE,
+            "MPP stayed full for {DEADLINE:?} at AU {pts}"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+fn file(s: &mut State, dec: &mut MppDecoder) -> Result<End> {
+    let o = s.opts;
     let data = std::fs::read(&o.input).with_context(|| format!("reading {}", o.input.display()))?;
-    let aus = split_aus(&data);
+    let aus = split(&data);
     ensure!(
         !aus.is_empty(),
         "{} holds no H.264 access units",
         o.input.display()
     );
-    let cpu0 = cpu_seconds();
+    for (index, au) in aus.iter().enumerate() {
+        if let Some(end) = s.done() {
+            return Ok(end);
+        }
+        put(dec, &data[au.clone()], index as i64, &mut |d| s.drain(d))?;
+        s.drain(dec)?;
+    }
+    let mut finishing = Instant::now();
+    while s.done().is_none() && !dec.eos() && finishing.elapsed() < DEADLINE {
+        dec.finish()?;
+        let busy = Instant::now();
+        s.drain(dec)?;
+        finishing += busy.elapsed();
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(s.done().unwrap_or(End::Eof))
+}
+
+/// The stream's bytes as they arrive, on a thread, copied to `--tee`; the
+/// channel closes at the end of the stream, with an error if reading failed.
+fn reader(o: &Opts) -> Result<Receiver<Result<Vec<u8>>>> {
+    let mut tee = o
+        .tee
+        .as_ref()
+        .map(File::create)
+        .transpose()
+        .context("creating --tee")?;
+    let path = o.input.clone();
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        let mut src: Box<dyn std::io::Read> = if path.as_os_str() == "-" {
+            Box::new(std::io::stdin())
+        } else {
+            match File::open(&path) {
+                Ok(f) => Box::new(f),
+                Err(e) => {
+                    let _ = tx.send(Err(anyhow::anyhow!("opening {}: {e}", path.display())));
+                    return;
+                }
+            }
+        };
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let chunk = match src.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => buf[..n].to_vec(),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = tx.send(Err(anyhow::anyhow!("reading the stream: {e}")));
+                    return;
+                }
+            };
+            if let Some(t) = &mut tee {
+                if let Err(e) = t.write_all(&chunk) {
+                    let _ = tx.send(Err(anyhow::anyhow!("writing --tee: {e}")));
+                    return;
+                }
+            }
+            if tx.send(Ok(chunk)).is_err() {
+                return;
+            }
+        }
+    });
+    Ok(rx)
+}
+
+fn live(s: &mut State, dec: &mut MppDecoder) -> Result<End> {
+    let rx = reader(s.opts)?;
+    let period = Duration::from_secs_f64(1.0 / s.opts.fps);
+    let mut splitter = Splitter::default();
+    let (mut newest, mut last_proc, mut arrived) =
+        (None::<(Frame, u64)>, None::<Instant>, Instant::now());
+    let mut pts = 0i64;
+    // Every picture MPP has: the newest kept, the older ones returned to it.
+    let take =
+        |s: &mut State, d: &mut MppDecoder, newest: &mut Option<(Frame, u64)>| -> Result<()> {
+            while let Some(f) = d.next_frame()? {
+                *newest = Some((f, s.shown));
+                s.shown += 1;
+            }
+            Ok(())
+        };
+    let end = loop {
+        if let Some(end) = s.done() {
+            break end;
+        }
+        let mut chunks = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(c) => vec![c?],
+            Err(RecvTimeoutError::Timeout) if arrived.elapsed() >= s.opts.stall => {
+                break End::Stall
+            }
+            Err(RecvTimeoutError::Timeout) => Vec::new(),
+            Err(RecvTimeoutError::Disconnected) => break End::Eof,
+        };
+        // Everything that has arrived is decoded before a picture is chosen.
+        while let Ok(c) = rx.try_recv() {
+            chunks.push(c?);
+        }
+        if !chunks.is_empty() {
+            arrived = Instant::now();
+        }
+        for chunk in chunks {
+            for au in splitter.push(&chunk) {
+                put(dec, &au, pts, &mut |d| take(s, d, &mut newest))?;
+                pts += 1;
+                take(s, dec, &mut newest)?;
+            }
+        }
+        take(s, dec, &mut newest)?;
+        if newest.is_some() && last_proc.is_none_or(|t| t.elapsed() >= period) {
+            let Some((frame, i)) = newest.take() else {
+                continue;
+            };
+            last_proc = Some(Instant::now());
+            let decode = s.last.elapsed().as_secs_f64() * 1e3;
+            let rec = s.process(&frame, s.started.elapsed().as_secs_f64(), i, decode)?;
+            drop(frame);
+            s.record(rec)?;
+        }
+    };
+    if end == End::Eof {
+        if let Some(au) = splitter.finish() {
+            put(dec, &au, pts, &mut |d| take(s, d, &mut newest))?;
+        }
+    }
+    Ok(end)
+}
+
+pub fn run(o: &Opts) -> Result<()> {
     let hw = crate::hw(o)?;
     let region = Pool::open("region", &hw, &o.model, &o.masks, true)?;
+    let full_hw = crate::card::Hw {
+        kind: None,
+        ..hw.clone()
+    };
     let full = o
         .full_model
         .as_ref()
-        .map(|m| Pool::open("full", &hw, m, &o.full_masks, true))
+        .map(|m| Pool::open("full", &full_hw, m, &o.full_masks, true))
         .transpose()?;
     let mut dec = MppDecoder::open()?;
     let out = o
@@ -428,6 +674,7 @@ pub fn run(o: &Opts) -> Result<()> {
         .transpose()
         .context("creating --out")?;
     let started = Instant::now();
+    let cpu0 = cpu_seconds();
     let mut s = State {
         opts: o,
         rga: hw.rga,
@@ -440,37 +687,20 @@ pub fn run(o: &Opts) -> Result<()> {
         next_t: 0.0,
         started,
         last: started,
+        cpu_mark: cpu0,
         out,
         recs: Vec::new(),
+        labels: Labels::new(),
+        interval: (started, 0, 0.0, cpu_total(cpu0)),
     };
-    for (index, au) in aus.iter().enumerate() {
-        if s.done() {
-            break;
-        }
-        let mut full_since = Instant::now();
-        while dec.put(&data[au.clone()], index as i64)? == Put::Full {
-            let busy = Instant::now();
-            s.drain(&mut dec)?;
-            full_since += busy.elapsed();
-            ensure!(
-                full_since.elapsed() < DEADLINE,
-                "MPP stayed full for {DEADLINE:?} at AU {index}"
-            );
-            thread::sleep(Duration::from_millis(1));
-        }
-        s.drain(&mut dec)?;
-    }
-    let mut finishing = Instant::now();
-    while !s.done() && !dec.eos() && finishing.elapsed() < DEADLINE {
-        dec.finish()?;
-        let busy = Instant::now();
-        s.drain(&mut dec)?;
-        finishing += busy.elapsed();
-        thread::sleep(Duration::from_millis(1));
-    }
+    let end = if o.live {
+        live(&mut s, &mut dec)?
+    } else {
+        file(&mut s, &mut dec)?
+    };
     let wall = started.elapsed().as_secs_f64();
     let cpu1 = cpu_seconds();
-    let sum = summary(&s, wall, (cpu1.0 - cpu0.0, cpu1.1 - cpu0.1), &dec);
+    let sum = summary(&s, wall, (cpu1.0 - cpu0.0, cpu1.1 - cpu0.1), &dec, end);
     if let (Some(mut w), Some(p)) = (s.out.take(), &o.out) {
         w.flush()?;
         drop(w);
@@ -481,6 +711,11 @@ pub fn run(o: &Opts) -> Result<()> {
         )?;
     }
     println!("{}", serde_json::to_string_pretty(&sum)?);
+    ensure!(
+        end != End::Stall,
+        "watchdog: no input for {:?}; the stream stalled",
+        o.stall
+    );
     Ok(())
 }
 
@@ -488,20 +723,4 @@ fn tmp(p: &Path) -> std::path::PathBuf {
     let mut s = p.as_os_str().to_owned();
     s.push(".tmp");
     s.into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::split_aus;
-
-    #[test]
-    fn access_units_split_on_aud_parameter_sets_and_first_slices() {
-        // AUD, SPS, PPS, IDR slice (first_mb 0) | slice (first_mb 0) | SEI, slice
-        let data = [
-            0, 0, 0, 1, 9, 0xf0, 0, 0, 1, 7, 1, 0, 0, 1, 8, 1, 0, 0, 1, 5, 0x88, 0, 0, 1, 1, 0x9a,
-            0, 0, 1, 6, 5, 0, 0, 1, 1, 0x9a, 1,
-        ];
-        let aus = split_aus(&data);
-        assert_eq!(aus, vec![0..21, 21..26, 26..data.len()]);
-    }
 }

@@ -236,7 +236,7 @@ impl Pipeline {
             "n_seeded": plan.seeds.len(),
             "detections": merged.iter().map(|d| json!([
                 d.bx[0] as i64, d.bx[1] as i64, d.bx[2] as i64, d.bx[3] as i64,
-                round_to(d.score, 4), d.label, d.source.name(),
+                round_to(d.score, 4), d.label, d.source.name(), crate::coco::name(d.label),
             ])).collect::<Vec<_>>(),
             "tracked": self.tracker.report(),
         });

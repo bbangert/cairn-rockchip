@@ -79,12 +79,12 @@ pub fn clipped(b: Bx, r: Bx, shape: Shape) -> bool {
         || (h - r[3] > 5.0 && r[3] - b[3] <= 5.0)
 }
 
+/// The smallest region side. Frigate's is the model side rounded up to a
+/// multiple of 4 below 320 and 320 for every larger model; here a region
+/// model above 320 (RF-DETR at 384) gets its own side instead, so its crops
+/// are never upscaled. At 320 the two agree.
 pub fn min_region_size(model: usize) -> f64 {
-    if model < 320 {
-        model.next_multiple_of(4) as f64
-    } else {
-        320.0
-    }
+    model.next_multiple_of(4) as f64
 }
 
 pub fn overlaps(a: Bx, b: Bx) -> bool {

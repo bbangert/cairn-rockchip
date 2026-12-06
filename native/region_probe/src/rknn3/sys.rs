@@ -24,7 +24,9 @@ pub const QUERY_CORE_NUMBER: c_int = 13;
 
 pub const TENSOR_FLOAT32: c_int = 0;
 pub const TENSOR_FLOAT16: c_int = 1;
+pub const TENSOR_INT8: c_int = 2;
 pub const TENSOR_UINT8: c_int = 3;
+pub const TENSOR_INT16: c_int = 4;
 pub const LAYOUT_NHWC: c_int = 2;
 pub const LAYOUT_NC1HWC2: c_int = 3;
 

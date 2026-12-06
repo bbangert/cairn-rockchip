@@ -275,7 +275,8 @@ impl Tracker {
             .map(|t| {
                 let present = t.seen == self.frame;
                 json!({
-                    "id": t.id, "cls": t.label, "box": t.bx.map(|v| v as i64),
+                    "id": t.id, "cls": t.label, "class_id": t.label, "label": crate::coco::name(t.label),
+                    "box": t.bx.map(|v| v as i64),
                     "score": round_to(t.score, 4), "stationary": t.motionless >= self.sthr,
                     "present": present,
                     "carried": present && matches!(t.src, Source::Seed | Source::Carry),

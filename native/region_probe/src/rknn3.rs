@@ -131,13 +131,96 @@ impl Input {
     }
 }
 
+/// `--model-kind`: how the outputs become rows ([`crate::heads`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelKind {
+    /// One `[1,K,6]` tensor: Rockchip's post-processing built in.
+    YoloPp,
+    /// Boxes `[1,Q,4]` and logits `[1,Q,C]`.
+    RfDetr,
+}
+
+impl ModelKind {
+    pub fn parse(s: &str) -> Option<Option<Self>> {
+        Some(match s {
+            "auto" => None,
+            "yolo-pp" => Some(Self::YoloPp),
+            "rfdetr" => Some(Self::RfDetr),
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::YoloPp => "yolo-pp",
+            Self::RfDetr => "rfdetr",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Head {
+    YoloPp,
+    RfDetr {
+        boxes: usize,
+        logits: usize,
+        classes: usize,
+        min_score: f64,
+    },
+}
+
+fn shape(a: &sys::TensorAttr) -> &[u32] {
+    &a.shape[..(a.n_dims as usize).min(sys::MAX_DIMS)]
+}
+
+fn elem_size(dtype: c_int) -> Option<u64> {
+    match dtype {
+        sys::TENSOR_INT8 | sys::TENSOR_UINT8 => Some(1),
+        sys::TENSOR_FLOAT16 | sys::TENSOR_INT16 => Some(2),
+        sys::TENSOR_FLOAT32 => Some(4),
+        _ => None,
+    }
+}
+
+/// The head the outputs fit, or `kind`'s if they fit it; by shape, and for
+/// RF-DETR by the export's names where it kept them.
+fn head(outs: &[sys::TensorAttr], kind: Option<ModelKind>, min_score: f64) -> Result<Head> {
+    let last = |a: &sys::TensorAttr| shape(a).last().copied().unwrap_or(0);
+    let yolo = outs.len() == 1 && last(&outs[0]) == 6;
+    let rf = (outs.len() == 2).then(|| {
+        let named = outs.iter().position(|a| cstr(&a.name) == "pred_boxes");
+        let boxes = named.or_else(|| outs.iter().position(|a| last(a) == 4))?;
+        let logits = 1 - boxes;
+        let (q, classes) = (outs[boxes].n_elems / 4, last(&outs[logits]) as usize);
+        (q > 0 && classes > 0 && outs[logits].n_elems as usize == q as usize * classes).then_some(
+            Head::RfDetr {
+                boxes,
+                logits,
+                classes,
+                min_score,
+            },
+        )
+    });
+    let rf = rf.flatten();
+    let shapes: Vec<Value> = outs.iter().map(attr_json).collect();
+    match (kind, yolo, rf) {
+        (None | Some(ModelKind::YoloPp), true, _) => Ok(Head::YoloPp),
+        (None | Some(ModelKind::RfDetr), _, Some(h)) => Ok(h),
+        (k, ..) => bail!(
+            "outputs fit no {} head (one [1,K,6] tensor, or boxes [1,Q,4] and logits [1,Q,C]): {}",
+            k.map_or("known", ModelKind::name),
+            json!(shapes)
+        ),
+    }
+}
+
 pub struct Card {
     lib: Library,
     ctx: sys::Context,
     pub mask: u32,
     in_attr: sys::TensorAttr,
-    out_attr: sys::TensorAttr,
-    out_mem: *mut sys::TensorMem,
+    outputs: Vec<(sys::TensorAttr, *mut sys::TensorMem)>,
+    head: Head,
     input: Option<Input>,
     /// The model's square input side and RGB row stride in pixels.
     pub side: u32,
@@ -152,7 +235,16 @@ unsafe impl Send for Card {}
 impl Card {
     /// A context on one core with the model loaded and its output memory.
     /// `step` hears each call before it is made, so a hang names its call.
-    pub fn open(lib: Library, model: &Path, mask: u32, step: &dyn Fn(&str)) -> Result<Self> {
+    /// `kind` `None` picks the head from the outputs; `min_score` is
+    /// RF-DETR's cut.
+    pub fn open(
+        lib: Library,
+        model: &Path,
+        mask: u32,
+        kind: Option<ModelKind>,
+        min_score: f64,
+        step: &dyn Fn(&str),
+    ) -> Result<Self> {
         let weight = model.with_extension("weight");
         let path = |p: &Path| {
             CString::new(p.as_os_str().as_encoded_bytes())
@@ -172,9 +264,8 @@ impl Card {
             mask,
             // SAFETY: plain data; filled by the queries below.
             in_attr: unsafe { std::mem::zeroed() },
-            // SAFETY: as above.
-            out_attr: unsafe { std::mem::zeroed() },
-            out_mem: ptr::null_mut(),
+            outputs: Vec::new(),
+            head: Head::YoloPp,
             input: None,
             side: 0,
             stride: 0,
@@ -204,14 +295,21 @@ impl Card {
         let mut io = sys::InputOutputNum::default();
         card.query(sys::QUERY_IN_OUT_NUM, &mut io)?;
         ensure!(
-            io.n_input == 1 && io.n_output == 1,
-            "the model has {io:?}; this tool feeds 1 input, reads 1 output"
+            io.n_input == 1 && (1..=2).contains(&io.n_output),
+            "the model has {io:?}; this tool feeds 1 input and reads 1 or 2 outputs"
         );
-        // `index` 0 in both, as zeroed: the tensor to describe.
-        let (mut a, mut o) = (card.in_attr, card.out_attr);
+        // `index` 0, as zeroed: the tensor to describe.
+        let mut a = card.in_attr;
         card.query(sys::QUERY_INPUT_ATTR, &mut a)?;
-        card.query(sys::QUERY_OUTPUT_ATTR, &mut o)?;
-        (card.in_attr, card.out_attr) = (a, o);
+        card.in_attr = a;
+        let mut outs = Vec::new();
+        for index in 0..io.n_output {
+            // SAFETY: plain data, filled by the query.
+            let mut o: sys::TensorAttr = unsafe { std::mem::zeroed() };
+            o.index = index;
+            card.query(sys::QUERY_OUTPUT_ATTR, &mut o)?;
+            outs.push(o);
+        }
         let a = &card.in_attr;
         let shape = &a.shape[..(a.n_dims as usize).min(sys::MAX_DIMS)];
         ensure!(
@@ -231,19 +329,16 @@ impl Card {
             }
             _ => card.side,
         };
-        let o = &card.out_attr;
-        ensure!(
-            matches!(o.dtype, sys::TENSOR_FLOAT16 | sys::TENSOR_FLOAT32)
-                && o.layout != sys::LAYOUT_NC1HWC2
-                && o.n_elems.is_multiple_of(6),
-            "output is not float rows of 6: {}",
-            attr_json(o)
-        );
-        let size = o
-            .aligned_size
-            .max(u64::from(o.n_elems) * if o.dtype == sys::TENSOR_FLOAT16 { 2 } else { 4 });
-        step("rknn3_create_mem (output)…");
-        card.out_mem = card.create_mem(size, o.core_id)?;
+        card.head = head(&outs, kind, min_score)?;
+        for o in outs {
+            let size = elem_size(o.dtype)
+                .filter(|_| o.layout != sys::LAYOUT_NC1HWC2)
+                .with_context(|| format!("an output this tool cannot read: {}", attr_json(&o)))?;
+            step(&format!("rknn3_create_mem (output {})…", o.index));
+            let mem =
+                card.create_mem(o.aligned_size.max(u64::from(o.n_elems) * size), o.core_id)?;
+            card.outputs.push((o, mem));
+        }
         Ok(card)
     }
 
@@ -270,6 +365,13 @@ impl Card {
         Ok(mem)
     }
 
+    pub fn head_name(&self) -> &'static str {
+        match self.head {
+            Head::YoloPp => ModelKind::YoloPp.name(),
+            Head::RfDetr { .. } => ModelKind::RfDetr.name(),
+        }
+    }
+
     /// The runtime's API and driver versions and its core count.
     pub fn info(&self) -> Value {
         // SAFETY: plain data, filled by the query.
@@ -284,7 +386,8 @@ impl Card {
         json!({
             "sdk": version.map_or_else(|e| json!(format!("{e:#}")), |(a, d)| json!({"api": a, "driver": d})),
             "cores": cores.map_or_else(|e| json!(format!("{e:#}")), Value::from),
-            "input": attr_json(&self.in_attr), "output": attr_json(&self.out_attr),
+            "head": format!("{:?}", self.head), "input": attr_json(&self.in_attr),
+            "outputs": self.outputs.iter().map(|(a, _)| attr_json(a)).collect::<Vec<_>>(),
         })
     }
 
@@ -425,52 +528,85 @@ impl Card {
             }
         }
         let mut in_attr = self.in_attr;
-        let mut out_attr = self.out_attr;
+        let mut out_attrs: Vec<sys::TensorAttr> = self.outputs.iter().map(|o| o.0).collect();
         let inputs = [sys::Tensor {
             mem,
             attr: &mut in_attr,
         }];
-        let mut outputs = [sys::Tensor {
-            mem: self.out_mem,
-            attr: &mut out_attr,
-        }];
-        // SAFETY: live tensors of this context, one in and one out.
-        check("rknn3_run", unsafe {
-            (self.lib.run)(self.ctx, inputs.as_ptr(), 1, outputs.as_mut_ptr(), 1)
-        })?;
-        self.sync(
-            self.out_mem,
-            sys::SYNC_FROM_DEVICE,
-            "rknn3_mem_sync(output, FROM_DEVICE)",
-        )?;
-        let n = self.out_attr.n_elems as usize;
-        // SAFETY: the output mapping holds `n` elements of the attribute's
-        // type (its size was taken from them).
-        let values: Vec<f32> = unsafe {
-            let base = (*self.out_mem).virt_addr;
-            if self.out_attr.dtype == sys::TENSOR_FLOAT16 {
-                std::slice::from_raw_parts(base.cast::<u16>(), n)
-                    .iter()
-                    .map(|&h| f16(h))
-                    .collect()
-            } else {
-                std::slice::from_raw_parts(base.cast::<f32>(), n).to_vec()
-            }
-        };
-        Ok(values
-            .as_chunks::<6>()
-            .0
+        let mut outputs: Vec<sys::Tensor> = self
+            .outputs
             .iter()
-            .filter(|r| r[0] > 0.0)
-            .copied()
-            .collect())
+            .zip(&mut out_attrs)
+            .map(|(o, attr)| sys::Tensor { mem: o.1, attr })
+            .collect();
+        // SAFETY: live tensors of this context: its one input and every output.
+        check("rknn3_run", unsafe {
+            (self.lib.run)(
+                self.ctx,
+                inputs.as_ptr(),
+                1,
+                outputs.as_mut_ptr(),
+                outputs.len() as u32,
+            )
+        })?;
+        let mut values = Vec::with_capacity(self.outputs.len());
+        for (a, mem) in &self.outputs {
+            self.sync(
+                *mem,
+                sys::SYNC_FROM_DEVICE,
+                "rknn3_mem_sync(output, FROM_DEVICE)",
+            )?;
+            values.push(read(a, *mem));
+        }
+        let side = self.side as f32;
+        Ok(match self.head {
+            Head::YoloPp => crate::heads::yolo_pp(&values[0]),
+            Head::RfDetr {
+                boxes,
+                logits,
+                classes,
+                min_score,
+            } => crate::heads::rfdetr(&values[boxes], &values[logits], classes, side, min_score),
+        })
+    }
+}
+
+/// An output as floats, whatever its type: halves and singles as they are,
+/// integers through the attribute's scale and zero point.
+fn read(a: &sys::TensorAttr, mem: *mut sys::TensorMem) -> Vec<f32> {
+    let n = a.n_elems as usize;
+    let scale = if a.qnt_scale == 0.0 { 1.0 } else { a.qnt_scale };
+    let q = |v: f32| (v - a.qnt_zero_point as f32) * scale;
+    // SAFETY: the output mapping holds `n` elements of the attribute's type
+    // (its size was taken from them, and `open` refused other types).
+    unsafe {
+        let base = (*mem).virt_addr;
+        match a.dtype {
+            sys::TENSOR_FLOAT16 => std::slice::from_raw_parts(base.cast::<u16>(), n)
+                .iter()
+                .map(|&h| f16(h))
+                .collect(),
+            sys::TENSOR_FLOAT32 => std::slice::from_raw_parts(base.cast::<f32>(), n).to_vec(),
+            sys::TENSOR_INT8 => std::slice::from_raw_parts(base.cast::<i8>(), n)
+                .iter()
+                .map(|&v| q(f32::from(v)))
+                .collect(),
+            sys::TENSOR_UINT8 => std::slice::from_raw_parts(base.cast::<u8>(), n)
+                .iter()
+                .map(|&v| q(f32::from(v)))
+                .collect(),
+            _ => std::slice::from_raw_parts(base.cast::<i16>(), n)
+                .iter()
+                .map(|&v| q(f32::from(v)))
+                .collect(),
+        }
     }
 }
 
 impl Drop for Card {
     fn drop(&mut self) {
         self.target = None;
-        let mut mems = vec![self.out_mem];
+        let mut mems: Vec<_> = self.outputs.iter().map(|o| o.1).collect();
         mems.extend(self.input.as_ref().map(Input::mem));
         for mem in mems.into_iter().filter(|m| !m.is_null()) {
             // SAFETY: created for this context, destroyed once.

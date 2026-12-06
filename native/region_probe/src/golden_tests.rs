@@ -197,7 +197,25 @@ fn replay(name: &str) {
             .map(|((r, _), v)| (rows(v), Mapping::region(*r, 320)))
             .collect();
         let want = &f["record"];
-        let got = pl.finish(plan, full, regions, want["t"].as_f64().unwrap_or(0.0));
+        let mut got = pl.finish(plan, full, regions, want["t"].as_f64().unwrap_or(0.0));
+        // The prototype's record has no class names: they are this tool's.
+        for t in got["tracked"].as_array_mut().into_iter().flatten() {
+            if let Some(o) = t.as_object_mut() {
+                assert_eq!(
+                    o.remove("label"),
+                    Some(crate::coco::name(o["cls"].as_i64().unwrap_or(-1) as i32).into())
+                );
+                assert_eq!(o.remove("class_id"), Some(o["cls"].clone()));
+            }
+        }
+        for d in got["detections"].as_array_mut().into_iter().flatten() {
+            if let Some(a) = d.as_array_mut() {
+                assert_eq!(
+                    a.pop(),
+                    Some(crate::coco::name(a[5].as_i64().unwrap_or(-1) as i32).into())
+                );
+            }
+        }
         for key in want
             .as_object()
             .map(|o| o.keys().cloned().collect::<Vec<_>>())
@@ -278,4 +296,35 @@ fn motion_speed() {
         "{:.3} ms per frame",
         t.elapsed().as_secs_f64() * 1e3 / frames.len() as f64
     );
+}
+
+/// RF-DETR nano's float ONNX outputs on two COCO images
+/// (`tests/gen_rfdetr.py`) through the decode: the rows of the verified
+/// Python post-processing.
+#[test]
+fn rfdetr_decode_matches_the_verified_post_processing() {
+    let golden = fixture("rfdetr.json");
+    let images = golden["images"].as_object().cloned().unwrap_or_default();
+    assert_eq!(images.len(), 2);
+    for (id, want) in images {
+        let path = format!(
+            "{}/tests/fixtures/rfdetr-{id}.bin",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let raw = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let v: Vec<f32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        let (boxes, logits) = v.split_at(300 * 4);
+        let got = crate::heads::rfdetr(boxes, logits, 91, 384.0, 0.25);
+        let want = rows(&want);
+        assert_eq!(got.len(), want.len(), "image {id}");
+        for (g, w) in got.iter().zip(&want) {
+            assert!((g[0] - w[0]).abs() < 1e-6, "image {id}: {g:?} vs {w:?}");
+            assert_eq!(g[1..], w[1..], "image {id}");
+        }
+    }
 }

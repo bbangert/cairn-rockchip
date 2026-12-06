@@ -8,15 +8,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context as _, Result};
-use serde_json::json;
+use serde_json::{json, Value};
 
+use crate::annexb::split as split_aus;
 use crate::board::dma::DmaHeap;
 use crate::board::mpp::{Frame, MppDecoder, Put};
 use crate::card::{collect, letterbox_crop, region_crop, Crop, Hw, Job, Pool};
 use crate::geometry::{round_to, Row};
 use crate::rga::{Picture, Rect, Rga, RGB888};
 use crate::rknn3::{Card, InputMode};
-use crate::run::{picture, split_aus, MotionBlit};
+use crate::run::{picture, MotionBlit};
 use crate::Opts;
 
 fn step<T>(failed: &mut usize, name: &str, f: impl FnOnce() -> Result<(T, String)>) -> Option<T> {
@@ -46,10 +47,17 @@ fn rows_text(rows: &[Row]) -> String {
     let top: Vec<_> = rows
         .iter()
         .take(5)
-        .map(|r| r.map(|v| round_to(f64::from(v), 2)))
+        .map(|r| {
+            let mut v: Vec<Value> = r
+                .iter()
+                .map(|&x| round_to(f64::from(x), 2).into())
+                .collect();
+            v.push(crate::coco::name(r[1] as i32).into());
+            v
+        })
         .collect();
     format!(
-        "{} rows (score, class, x1, y1, x2, y2), top {}",
+        "{} rows (score, class, x1, y1, x2, y2, label), top {}",
         rows.len(),
         json!(top)
     )
@@ -142,11 +150,12 @@ fn one_context(
     heap: &DmaHeap,
     model: &Path,
     p: &Picture,
-    crop: Crop,
     mode: InputMode,
 ) -> Result<((Vec<Row>, f64), String)> {
     let echo = |at: &str| println!("  ctx 0 (0x01): {at}");
-    let mut card = Card::open(hw.lib, model, 0x01, &echo)?;
+    let mut card = Card::open(hw.lib, model, 0x01, hw.kind, hw.min_score, &echo)?;
+    let (w, h) = (f64::from(p.width), f64::from(p.height));
+    let crop = region_crop(centre(p, card.side), w, h, card.side).0;
     let info = card.info();
     let (bound, _) = card.bind(&hw.rga, heap, mode, &echo)?;
     let target = card.target.as_ref().context("no input target")?;
@@ -275,7 +284,7 @@ pub fn selftest(o: &Opts) -> Result<bool> {
             &mut failed,
             &format!("card context 0x01, input {}", mode.name()),
             || {
-                let ((rows, per), detail) = one_context(&hw, &heap, &o.model, &p, crop, mode)?;
+                let ((rows, per), detail) = one_context(&hw, &heap, &o.model, &p, mode)?;
                 let same = reference.as_ref().map(|r| *r == rows);
                 Ok((
                     (rows, per),
@@ -315,6 +324,7 @@ pub fn selftest(o: &Opts) -> Result<bool> {
         step(&mut failed, &name, || {
             let pool = Pool::open("region", &cfg, &o.model, &o.masks, true)?;
             let jobs = n * k;
+            let crop = region_crop(centre(&p, pool.side), w, h, pool.side).0;
             let (rows, secs) = parallel(&p, &[(&pool, crop, jobs)])?;
             let rate = jobs as f64 / secs;
             let same = rows[0].iter().all(|r| *r == rows[0][0]);
@@ -335,7 +345,17 @@ pub fn selftest(o: &Opts) -> Result<bool> {
         );
         step(&mut failed, &name, || {
             let region = Pool::open("region", &hw, &o.model, &o.masks, true)?;
-            let full = Pool::open("full", &hw, model, &o.full_masks, true)?;
+            let full = Pool::open(
+                "full",
+                &Hw {
+                    kind: None,
+                    ..hw.clone()
+                },
+                model,
+                &o.full_masks,
+                true,
+            )?;
+            let crop = region_crop(centre(&p, region.side), w, h, region.side).0;
             let lb = letterbox_crop(w, h, full.side).0;
             let jobs = n * o.full_masks.len();
             let (rows, secs) = parallel(&p, &[(&full, lb, jobs), (&region, crop, n * k)])?;

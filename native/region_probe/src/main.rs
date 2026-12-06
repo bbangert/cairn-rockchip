@@ -22,10 +22,13 @@ macro_rules! note {
     };
 }
 
+mod annexb;
 mod card;
+mod coco;
 mod geometry;
 #[cfg(test)]
 mod golden_tests;
+mod heads;
 mod motion;
 mod pipeline;
 mod regions;
@@ -44,14 +47,15 @@ use pipeline::{Config, Mode};
 use rknn3::InputMode;
 use startup::Startup;
 
-const USAGE: &str = "usage: region-probe ANNEXB.h264 --model REGION.rknn [--full-model FULL.rknn]
+const USAGE: &str = "usage: region-probe ANNEXB.h264|-|FIFO --model REGION.rknn [--full-model FULL.rknn]
+  [--model-kind auto|yolo-pp|rfdetr] [--duration SECS] [--stall-secs 10] [--tee COPY.h264] [--status-secs 30]
   [--mode frigate|hybrid|fullframe] [--startup full|tiles|none] [--cap 12] [--fps 5] [--src-fps 30]
   [--pace max|realtime] [--max-frames N] [--labels person,car,cat,dog] [--min-score 0.5]
   [--contexts 8 | --masks 0x01,0x02,...] [--full-masks 0x40,0x80] [--input-mem auto|mem-fd|from-fd|copy]
   [--ctx-init serial|parallel] [--rga-lock on|off] [--watchdog 20]
   [--rknn3-lib PATH] [--heap /dev/dma_heap/system] [--cold-motion] [--out FRAMES.jsonl] [--quiet]
 or: region-probe ANNEXB.h264 --selftest --model REGION.rknn [--full-model FULL.rknn] [--frames 60] [--passes 16] ...
-Each .rknn needs its .weight beside it.";
+Each .rknn needs its .weight beside it. `-` or a FIFO is a live stream: paced by arrival, not --src-fps.";
 
 pub struct Opts {
     pub input: PathBuf,
@@ -71,6 +75,14 @@ pub struct Opts {
     pub heap: PathBuf,
     pub serial_init: bool,
     pub rga_lock: bool,
+    pub model_kind: Option<rknn3::ModelKind>,
+    /// `--min-score` as given, for RF-DETR's cut.
+    pub min_score: f64,
+    pub live: bool,
+    pub duration: Option<f64>,
+    pub stall: std::time::Duration,
+    pub tee: Option<PathBuf>,
+    pub status: std::time::Duration,
     pub watchdog: std::time::Duration,
     pub out: Option<PathBuf>,
     pub quiet: bool,
@@ -128,6 +140,13 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         selftest: false,
         selftest_frames: 60,
         selftest_passes: 16,
+        model_kind: None,
+        min_score: 0.5,
+        live: false,
+        duration: None,
+        stall: std::time::Duration::from_secs(10),
+        tee: None,
+        status: std::time::Duration::from_secs(30),
     };
     let mut explicit_masks = false;
     let mut it = args.iter();
@@ -172,7 +191,19 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--max-frames" => o.max_frames = num(value()?)? as usize,
             "--labels" => o.config.labels = labels(value()?)?,
-            "--min-score" => o.config.min_score = num(value()?)? as f32,
+            "--min-score" => {
+                o.min_score = num(value()?)?;
+                o.config.min_score = o.min_score as f32;
+            }
+            "--model-kind" => {
+                let v = value()?;
+                o.model_kind =
+                    rknn3::ModelKind::parse(v).ok_or_else(|| format!("--model-kind {v:?}"))?;
+            }
+            "--duration" => o.duration = Some(num(value()?)?),
+            "--stall-secs" => o.stall = std::time::Duration::from_secs_f64(num(value()?)?),
+            "--status-secs" => o.status = std::time::Duration::from_secs_f64(num(value()?)?),
+            "--tee" => o.tee = Some(value()?.into()),
             "--contexts" if !explicit_masks => {
                 o.masks = (0..num(value()?)? as u32).map(|i| 1 << (i % 8)).collect()
             }
@@ -216,6 +247,11 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             extra => return Err(format!("unexpected argument {extra:?}")),
         }
     }
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        o.live = o.input.as_os_str() == "-"
+            || std::fs::metadata(&o.input).is_ok_and(|m| m.file_type().is_fifo());
+    }
     if o.input.as_os_str().is_empty() || o.model.as_os_str().is_empty() {
         return Err("an Annex-B file and --model are required".into());
     }
@@ -239,6 +275,8 @@ fn hw(o: &Opts) -> anyhow::Result<card::Hw> {
         input: o.input_mem,
         serial_init: o.serial_init,
         watchdog: o.watchdog,
+        kind: o.model_kind,
+        min_score: o.min_score,
     })
 }
 

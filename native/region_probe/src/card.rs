@@ -17,7 +17,7 @@ use crate::board::dma::DmaHeap;
 use crate::geometry::{letterbox_inner, letterbox_scale, round_to, Bx, Row};
 use crate::pipeline::Mapping;
 use crate::rga::{Picture, Rect, Rga, Scratch};
-use crate::rknn3::{Card, InputMode, Library};
+use crate::rknn3::{Card, InputMode, Library, ModelKind};
 
 /// What one pass reads: `src` of the picture into `dst` of the input, the
 /// rest of the input `pad` (a `dst` short of the whole input).
@@ -100,6 +100,10 @@ pub struct Hw {
     pub input: InputMode,
     pub serial_init: bool,
     pub watchdog: Duration,
+    /// `None` picks the model's head from its outputs.
+    pub kind: Option<ModelKind>,
+    /// RF-DETR's score cut (the pipeline's `--min-score`).
+    pub min_score: f64,
 }
 
 pub struct Job {
@@ -120,6 +124,7 @@ pub struct Done {
 pub trait Context: Send {
     fn side(&self) -> u32;
     fn mode(&self) -> &'static str;
+    fn head(&self) -> &'static str;
     /// One job: its rows, blit ms and run ms; `step` hears each part before
     /// it starts.
     fn pass(&mut self, job: &Job, step: &dyn Fn(&str)) -> (Result<Vec<Row>>, f64, f64);
@@ -132,6 +137,7 @@ pub type Opener = Arc<dyn Fn(usize, u32, &dyn Fn(&str)) -> Result<Box<dyn Contex
 struct Stats {
     mask: u32,
     mode: &'static str,
+    head: &'static str,
     passes: u64,
     blit_ms: f64,
     run_ms: f64,
@@ -211,6 +217,10 @@ impl Context for CardContext {
 
     fn mode(&self) -> &'static str {
         self.mode
+    }
+
+    fn head(&self) -> &'static str {
+        self.card.head_name()
     }
 
     fn pass(&mut self, job: &Job, step: &dyn Fn(&str)) -> (Result<Vec<Row>>, f64, f64) {
@@ -293,7 +303,7 @@ impl Pool {
                 .serial_init
                 .then(|| INIT.lock().unwrap_or_else(|e| e.into_inner()));
             let heap = DmaHeap::open(&hw.heap)?;
-            let mut card = Card::open(hw.lib, &model, mask, step)?;
+            let mut card = Card::open(hw.lib, &model, mask, hw.kind, hw.min_score, step)?;
             let (bound, failed) = card.bind(&hw.rga, &heap, hw.input, step)?;
             for f in failed {
                 step(&format!("input binding {f}"));
@@ -353,6 +363,7 @@ impl Pool {
                             {
                                 let mut s = lock(&shared);
                                 s.stats[slot].mode = ctx.mode();
+                                s.stats[slot].head = ctx.head();
                                 s.step(slot, &format!("open, input {}", ctx.mode()), true);
                             }
                             // The opener counts answers; this sender is not
@@ -416,6 +427,15 @@ impl Pool {
             self.watchdog,
             s.where_()
         )
+    }
+
+    pub fn len(&self) -> usize {
+        self.workers.len()
+    }
+
+    /// The head each context decodes with (they share the model).
+    pub fn head(&self) -> &'static str {
+        lock(&self.shared).stats.first().map_or("", |s| s.head)
     }
 
     pub fn submit(&self, job: Job) -> Result<()> {
@@ -487,6 +507,10 @@ mod tests {
         }
 
         fn mode(&self) -> &'static str {
+            "fake"
+        }
+
+        fn head(&self) -> &'static str {
             "fake"
         }
 
