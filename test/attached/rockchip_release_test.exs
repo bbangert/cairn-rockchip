@@ -148,7 +148,7 @@ defmodule Cairn.RockchipReleaseTest do
     {"c58256dfc09f20cddafb1e97f6dc6127d83a0a41453a4e3c3de2de2416894409",
      "yolov9_t_640x384_i8.rknn", nil,
      {"3aa47d41705a1dce2879b39fa7ad40a9e042d6303f737fdc398f2a09ffd9d1c3",
-      "yolov9_t_640x384.onnx"}, "640x384", 30.0}
+      "yolov9_t_640x384.onnx"}, "640x384", 28.125}
   ]
 
   @yolox_ladder [
@@ -192,7 +192,7 @@ defmodule Cairn.RockchipReleaseTest do
 
     assert %{tier: 1, experimental: true, backend: "rknn", decoder: "rkmpp"} = profile
     assert profile.model_profile == "yolov9split"
-    assert profile.supported_cameras == 16
+    assert profile.supported_cameras == 15
     assert_ladder(profile, @ladder)
   end
 
@@ -245,7 +245,7 @@ defmodule Cairn.RockchipReleaseTest do
   test "rk3566-tier1 runs the first rung the fleet fits, on the store's files" do
     {dir, verified} = store()
 
-    for {cameras, rung} <- [{2, 1}, {3, 2}, {6, 2}, {7, 3}, {11, 4}, {12, 5}, {16, 5}] do
+    for {cameras, rung} <- [{2, 1}, {3, 2}, {6, 2}, {7, 3}, {11, 4}, {12, 5}, {15, 5}] do
       {sha256, _file, family, twin, size, _budget} = Enum.at(@ladder, rung - 1)
 
       twin =
@@ -264,8 +264,8 @@ defmodule Cairn.RockchipReleaseTest do
       assert profile == (family || "yolov9split")
     end
 
-    assert {:error, [error]} = Config.from_map(fleet("rk3566-tier1", 17), artifact: verified)
-    assert error =~ "17 cameras exceed supported_cameras 16"
+    assert {:error, [error]} = Config.from_map(fleet("rk3566-tier1", 16), artifact: verified)
+    assert error =~ "16 cameras exceed supported_cameras 15"
   end
 
   test "rk3566-tier1 is refused while a rung is missing, and warns while a twin is" do

@@ -13,8 +13,9 @@
 # reference rules, not the wire's (core's NMS and caps score lower).
 #
 # Budgets are boundary runs on the board in the release's own VM, three
-# contexts, gate open at 2 fps: the most cameras that each kept their full
-# rate through two 300 s cells, times the 1.875/s floor rate. They are taken
+# contexts, gate open at 2 fps: the most cameras at which every camera read
+# all 552 samples in each of two 300 s cells, times the 1.875/s floor rate
+# (docs/evidence/rk3566-yolov9-20261205.md). They are taken
 # at the CPU governor `performance`; this add-on sets none, so a board left
 # at `schedutil` may hold fewer.
 #
@@ -70,19 +71,21 @@ model_ladder:
     input_size: 640
     engine_budget: 20.625
   # 35.51 AP at 640x384, which COCO's mostly 4:3 images do not compare with
-  # the 640 figure. measured: 16 cameras with no sample replaced
-  # (p5-v9t384-16cam-r1-16cam-1796511690, p5-v9t384-16cam-r2-16cam-1796512019),
-  # every one at 552 in the first; in the second two cameras' samplers took
-  # 548 of 552. 14 and 15 were clean in one cell each. 16 was the most the
-  # run drove, so no count misses yet: the budget is a lower bound.
+  # the 640 figure. measured: 15 cameras clean
+  # (p5-v9t384-15cam-r1-15cam-1796511361, p5-v9t384-15cam-r2-15cam-1796514100),
+  # 19 miss (p5-v9t384-19cam-r1-19cam-1796515087,
+  # p5-v9t384-19cam-r2-19cam-1796515745). At 16, 17 and 18 no decoder
+  # replaced a sample, but in one cell at each some cameras' samplers took
+  # 548 of 552: the engine's own limit is 18 x 1.875 = 33.75, and the budget
+  # keeps to the count every camera read in full.
   - sha256: c58256dfc09f20cddafb1e97f6dc6127d83a0a41453a4e3c3de2de2416894409
     url: https://github.com/bbangert/cairn-models/releases/download/rk3566-yolov9-1/yolov9_t_640x384_i8.rknn
     twin_sha256: 3aa47d41705a1dce2879b39fa7ad40a9e042d6303f737fdc398f2a09ffd9d1c3
     twin_url: https://github.com/bbangert/cairn-models/releases/download/rk3566-yolov9-1/yolov9_t_640x384.onnx
     input_size: 640x384
-    engine_budget: 30.0
-# The 640x384 rung's sixteen measured cameras, a lower bound like its budget.
-supported_cameras: 16
+    engine_budget: 28.125
+# The bottom rung's 15 x 1.875; a sixteenth camera is refused.
+supported_cameras: 15
 # MPP decode and RGA scale. Named because a named decoder is a requirement:
 # without the device nodes detection stops and says so, rather than
 # decoding in software on the cores the rest of the pipeline needs.
