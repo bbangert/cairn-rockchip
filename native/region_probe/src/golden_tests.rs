@@ -260,3 +260,22 @@ fn motion_matches_the_prototype_on_real_frames() {
         assert_eq!(Value::from(md.calibrating), f["calibrating"], "frame {k}");
     }
 }
+
+/// Time per frame of the detector on the real luma (release: `cargo test
+/// --release -- --ignored motion_speed --nocapture`).
+#[test]
+#[ignore = "needs REGION_PROBE_REAL_LUMA"]
+fn motion_speed() {
+    let dir = std::env::var("REGION_PROBE_REAL_LUMA").expect("REGION_PROBE_REAL_LUMA");
+    let luma = std::fs::read(format!("{dir}/luma.bin")).expect("luma.bin");
+    let mut md = MotionDetector::new((1080, 1920), true);
+    let t = std::time::Instant::now();
+    let frames: Vec<&[u8]> = luma.chunks(100 * 177).collect();
+    for f in &frames {
+        md.detect(f);
+    }
+    println!(
+        "{:.3} ms per frame",
+        t.elapsed().as_secs_f64() * 1e3 / frames.len() as f64
+    );
+}

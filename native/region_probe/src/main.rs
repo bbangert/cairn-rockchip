@@ -121,7 +121,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         rknn3_lib: None,
         heap: board::dma::SYSTEM_HEAP.into(),
         serial_init: true,
-        rga_lock: true,
+        rga_lock: false,
         watchdog: std::time::Duration::from_secs(20),
         out: None,
         quiet: false,

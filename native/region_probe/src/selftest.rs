@@ -109,9 +109,10 @@ fn blit_rgb(rga: &Rga, heap: &DmaHeap, p: &Picture, crop: Crop, side: u32) -> Re
     let buf = heap.alloc(side as usize * side as usize * 3)?;
     let target = rga.import(buf.fd(), [side, side, side, side], RGB888)?;
     rga.fill(&target, full(side), crop.pad)?;
+    let mut scratch = None;
     let t = Instant::now();
     for _ in 0..10 {
-        rga.blit(p, crop.src, &target, crop.dst)?;
+        rga.scale(heap, &mut scratch, p, crop.src, &target, crop.dst)?;
     }
     let per = per_ms(t, 10);
     let (mean, varied) = buf.read(|b| {
@@ -150,7 +151,8 @@ fn one_context(
     let (bound, _) = card.bind(&hw.rga, heap, mode, &echo)?;
     let target = card.target.as_ref().context("no input target")?;
     hw.rga.fill(target, full(card.side), 0)?;
-    hw.rga.blit(p, crop.src, target, crop.dst)?;
+    hw.rga
+        .scale(heap, &mut None, p, crop.src, target, crop.dst)?;
     let first = Instant::now();
     let rows = card.run()?;
     let first_ms = per_ms(first, 1);
@@ -241,20 +243,21 @@ pub fn selftest(o: &Opts) -> Result<bool> {
     let (w, h) = (f64::from(p.width), f64::from(p.height));
     step(&mut failed, "rga motion blit", || {
         let shape = (p.height as usize, p.width as usize);
-        let blit = MotionBlit::new(&rga, &heap, shape)?;
+        let mut blit = MotionBlit::new(&rga, &heap, shape)?;
         let t = Instant::now();
-        let mut luma = Vec::new();
+        let (mut luma, mut steps) = (Vec::new(), Vec::new());
         for _ in 0..10 {
-            luma = blit.luma(&rga, &p)?;
+            (luma, steps) = blit.luma(&rga, &heap, &p)?;
         }
         let per = per_ms(t, 10);
+        let steps: Vec<f64> = steps.iter().map(|&v| round_to(v, 3)).collect();
         let (lo, hi) = (luma.iter().min(), luma.iter().max());
         ensure!(lo != hi, "the luma is one value: {lo:?}");
         let mean = luma.iter().map(|&v| f64::from(v)).sum::<f64>() / luma.len() as f64;
         let size = crate::motion::size_for(shape);
         Ok((
             (),
-            format!("{size:?} luma: {per} ms/blit, min {lo:?} mean {mean:.1} max {hi:?}"),
+            format!("{size:?} luma: {per} ms per luma, last one's blits {steps:?} ms (two when the frame is over 16x the motion size), min {lo:?} mean {mean:.1} max {hi:?}"),
         ))
     });
     let crop = region_crop(centre(&p, 320), w, h, 320).0;

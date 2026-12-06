@@ -22,7 +22,7 @@ use crate::geometry::{percentile, round_to};
 use crate::motion::size_for;
 use crate::pipeline::{Mapping, Pipeline};
 use crate::regions::Kind;
-use crate::rga::{Picture, Rect, Rga, Target, NV12};
+use crate::rga::{Picture, Rect, Rga, Scratch, Target, NV12};
 use crate::Opts;
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -93,11 +93,15 @@ pub fn picture(frame: &Frame) -> Result<Picture> {
     })
 }
 
-/// The motion detector's luma: one NV12 blit at an even width (RGA2's 4:2:0
-/// rule) on a 16-aligned stride, of which the detector's columns are read.
+/// The motion detector's luma: an NV12 blit at an even width (RGA2's 4:2:0
+/// rule) on a 16-aligned stride, of which the detector's columns are read;
+/// two blits where the frame is more than 16x the motion size (1920 rows to
+/// 100), through a scratch picture kept between frames.
 pub struct MotionBlit {
-    buf: DmaBuf,
+    // Before `buf`: the handle is released before the buffer goes.
     target: Target,
+    buf: DmaBuf,
+    scratch: Option<Scratch>,
     h: usize,
     w: usize,
 }
@@ -109,10 +113,17 @@ impl MotionBlit {
         let stride = we.next_multiple_of(16);
         let buf = heap.alloc(stride as usize * h * 3 / 2)?;
         let target = rga.import(buf.fd(), [we, h as u32, stride, h as u32], NV12)?;
-        Ok(Self { buf, target, h, w })
+        Ok(Self {
+            target,
+            buf,
+            scratch: None,
+            h,
+            w,
+        })
     }
 
-    pub fn luma(&self, rga: &Rga, p: &Picture) -> Result<Vec<u8>> {
+    /// The luma and the ms of each blit that made it.
+    pub fn luma(&mut self, rga: &Rga, heap: &DmaHeap, p: &Picture) -> Result<(Vec<u8>, Vec<f64>)> {
         let src = Rect {
             x: 0,
             y: 0,
@@ -120,23 +131,22 @@ impl MotionBlit {
             height: p.height as i32,
         };
         let [w, h, stride, _] = self.target.size.map(|v| v as i32);
-        rga.blit(
-            p,
-            src,
-            &self.target,
-            Rect {
-                x: 0,
-                y: 0,
-                width: w,
-                height: h,
-            },
-        )?;
+        let dst = Rect {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+        let ms = rga
+            .scale(heap, &mut self.scratch, p, src, &self.target, dst)
+            .context("motion blit")?;
         let (rows, cols, stride) = (self.h, self.w, stride as usize);
-        self.buf.read(|b| {
+        let luma = self.buf.read(|b| {
             (0..rows)
                 .flat_map(|y| b[y * stride..y * stride + cols].iter().copied())
                 .collect()
-        })
+        })?;
+        Ok((luma, ms))
     }
 }
 
@@ -226,7 +236,10 @@ impl State<'_> {
         let mut ms = Map::new();
         ms.insert("decode".into(), decode.into());
         let t0 = lap();
-        let luma = blit.as_ref().map(|b| b.luma(&self.rga, &p)).transpose()?;
+        let luma = match blit.as_mut() {
+            Some(b) => Some(b.luma(&self.rga, &self.heap, &p)?.0),
+            None => None,
+        };
         let t1 = lap();
         let (motion, calibrating) = luma.map_or((Vec::new(), false), |l| pl.motion(&l));
         let t2 = lap();

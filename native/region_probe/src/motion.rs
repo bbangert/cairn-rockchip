@@ -113,13 +113,19 @@ impl MotionDetector {
             .zip(&self.avg)
             .map(|(&v, &a)| v.abs_diff(a.abs().round_ties_even().min(255.0) as u8) > THRESHOLD)
             .collect();
+        // The 3x3 rectangle as a row pass then a column pass: the same max.
+        let mut rows = vec![false; w * h];
+        for y in 0..h {
+            let line = &th[y * w..(y + 1) * w];
+            for x in 0..w {
+                rows[y * w + x] = line[x.saturating_sub(1)..(x + 2).min(w)].contains(&true);
+            }
+        }
         let mut dilated = vec![false; w * h];
         for y in 0..h {
+            let (up, down) = (y.saturating_sub(1), (y + 1).min(h - 1));
             for x in 0..w {
-                let ys = y.saturating_sub(1)..(y + 2).min(h);
-                dilated[y * w + x] = ys
-                    .flat_map(|yy| (x.saturating_sub(1)..(x + 2).min(w)).map(move |xx| (yy, xx)))
-                    .any(|(yy, xx)| th[yy * w + xx]);
+                dilated[y * w + x] = rows[up * w + x] || rows[y * w + x] || rows[down * w + x];
             }
         }
         let f = self.resize_factor;
@@ -225,6 +231,10 @@ const DIRS: [(isize, isize); 8] = [
 /// left out. Each border is traced by Suzuki and Abe's procedure; OpenCV
 /// returns them in reverse raster order of their first pixel.
 pub fn external_contours(img: &[bool], w: usize, h: usize) -> Vec<Contour> {
+    // Most frames hold no motion: no flood of the background for them.
+    if !img.contains(&true) {
+        return Vec::new();
+    }
     let px = |y: isize, x: isize| {
         y >= 0 && x >= 0 && (y as usize) < h && (x as usize) < w && img[y as usize * w + x as usize]
     };

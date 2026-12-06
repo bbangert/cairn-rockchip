@@ -10,13 +10,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use serde_json::{json, Value};
 
 use crate::board::dma::DmaHeap;
 use crate::geometry::{letterbox_inner, letterbox_scale, round_to, Bx, Row};
 use crate::pipeline::Mapping;
-use crate::rga::{Picture, Rect, Rga};
+use crate::rga::{Picture, Rect, Rga, Scratch};
 use crate::rknn3::{Card, InputMode, Library};
 
 /// What one pass reads: `src` of the picture into `dst` of the input, the
@@ -196,6 +196,9 @@ pub struct Pool {
 struct CardContext {
     card: Card,
     rga: Rga,
+    heap: DmaHeap,
+    /// For a crop past RGA's 16x (a region over 16 model sides).
+    scratch: Option<Scratch>,
     mode: &'static str,
     /// The pad around the last partial blit, still in the input.
     padded: Option<Crop>,
@@ -221,6 +224,7 @@ impl Context for CardContext {
         step("blit…");
         let started = Instant::now();
         let padded = self.padded;
+        let (heap, scratch) = (&self.heap, &mut self.scratch);
         let blit = (|| {
             let target = self
                 .card
@@ -230,8 +234,10 @@ impl Context for CardContext {
             if c.dst != full && padded.is_none_or(|p| p.dst != c.dst || p.pad != c.pad) {
                 rga.fill(target, full, c.pad)?;
             }
-            rga.blit(&job.picture, c.src, target, c.dst)
-        })();
+            rga.scale(heap, scratch, &job.picture, c.src, target, c.dst)
+                .map(|_| ())
+        })()
+        .context("crop blit");
         self.padded = (c.dst != full).then_some(c);
         let blit_ms = started.elapsed().as_secs_f64() * 1e3;
         step("run…");
@@ -295,6 +301,8 @@ impl Pool {
             Ok(Box::new(CardContext {
                 card,
                 rga: hw.rga,
+                heap,
+                scratch: None,
                 mode: bound.name(),
                 padded: None,
             }) as Box<dyn Context>)

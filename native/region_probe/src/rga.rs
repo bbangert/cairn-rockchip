@@ -17,6 +17,8 @@ use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{bail, ensure, Result};
 
+use crate::board::dma::{DmaBuf, DmaHeap};
+
 pub use sys::Rect;
 
 pub const RGB888: c_int = sys::FORMAT_RGB_888;
@@ -38,9 +40,9 @@ fn text(ptr: *const std::ffi::c_char) -> String {
 }
 
 /// `--rga-lock`: one process-wide lock around every librga call, so the
-/// context threads' blits never overlap. Whether librga needs it is what the
-/// switch is for.
-static LOCK_ON: AtomicBool = AtomicBool::new(true);
+/// context threads' blits never overlap. Off by default: the board gave the
+/// same rows without it, and with it a frame's crops queue on each other.
+static LOCK_ON: AtomicBool = AtomicBool::new(false);
 static LOCK: Mutex<()> = Mutex::new(());
 
 pub fn set_lock(on: bool) {
@@ -53,6 +55,58 @@ pub fn lock_on() -> bool {
 
 fn guard() -> Option<MutexGuard<'static, ()>> {
     lock_on().then(|| LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// RGA scales 1/16x to 16x per axis in one blit; this keeps a margin.
+pub const MAX_RATIO: f64 = 15.9;
+
+fn in_range(from: u32, to: u32) -> bool {
+    let r = f64::from(from) / f64::from(to.max(1));
+    (1.0 / MAX_RATIO..=MAX_RATIO).contains(&r)
+}
+
+fn fits(from: (u32, u32), to: (u32, u32)) -> bool {
+    in_range(from.0, to.0) && in_range(from.1, to.1)
+}
+
+fn even_up(v: f64) -> u32 {
+    ((v / 2.0).ceil() * 2.0).max(2.0) as u32
+}
+
+/// The size, (w, h), of the picture between two blits when one blit from
+/// `src` to `dst` would scale past RGA's range; `None` when one is enough.
+/// A quarter of the source where that puts both blits in range (2560x1920
+/// and 3840x2160 to the motion size), else the geometric mean; both even.
+pub fn intermediate(src: (u32, u32), dst: (u32, u32)) -> Result<Option<(u32, u32)>> {
+    if fits(src, dst) {
+        return Ok(None);
+    }
+    let (sw, sh) = (f64::from(src.0), f64::from(src.1));
+    let quarter = (even_up(sw / 4.0), even_up(sh / 4.0));
+    let mean = (
+        even_up((sw * f64::from(dst.0)).sqrt()),
+        even_up((sh * f64::from(dst.1)).sqrt()),
+    );
+    for mid in [quarter, mean] {
+        if fits(src, mid) && fits(mid, dst) {
+            return Ok(Some(mid));
+        }
+    }
+    bail!(
+        "RGA scales 1/16x to 16x per blit, and {}x{} -> {}x{} does not fit in two",
+        src.0,
+        src.1,
+        dst.0,
+        dst.1
+    )
+}
+
+/// The NV12 picture between the two blits of a scale past RGA's range,
+/// allocated on first need and kept while its size holds.
+pub struct Scratch {
+    // Before `buf`: the handle is released before the buffer goes.
+    target: Target,
+    buf: DmaBuf,
 }
 
 #[derive(Clone, Copy)]
@@ -172,6 +226,15 @@ impl Rga {
     /// `src` of the picture scaled into `dst` of the target; to RGB in the
     /// picture's own BT.601 range, as the software path's swscale converts.
     pub fn blit(&self, p: &Picture, src: Rect, t: &Target, dst: Rect) -> Result<()> {
+        let dims = |r: Rect| (r.width.max(0) as u32, r.height.max(0) as u32);
+        ensure!(
+            fits(dims(src), dims(dst)),
+            "RGA scales 1/16x to 16x per blit: {}x{} -> {}x{}",
+            src.width,
+            src.height,
+            dst.width,
+            dst.height
+        );
         let size = [p.width, p.height, p.hor_stride, p.ver_stride];
         // Declared before `source`, so it is dropped after its release.
         let _g = guard();
@@ -199,5 +262,89 @@ impl Rga {
             )
         };
         self.check("improcess", status)
+    }
+
+    /// [`Self::blit`] in one blit, or in two through `scratch` when one
+    /// would scale past RGA's range. The ms of each blit.
+    pub fn scale(
+        &self,
+        heap: &DmaHeap,
+        scratch: &mut Option<Scratch>,
+        p: &Picture,
+        src: Rect,
+        t: &Target,
+        dst: Rect,
+    ) -> Result<Vec<f64>> {
+        let dims = |r: Rect| (r.width.max(0) as u32, r.height.max(0) as u32);
+        let ms = |at: std::time::Instant| at.elapsed().as_secs_f64() * 1e3;
+        let started = std::time::Instant::now();
+        let Some(mid) = intermediate(dims(src), dims(dst))? else {
+            self.blit(p, src, t, dst)?;
+            return Ok(vec![ms(started)]);
+        };
+        if scratch
+            .as_ref()
+            .is_none_or(|s| (s.target.size[0], s.target.size[1]) != mid)
+        {
+            let stride = mid.0.next_multiple_of(16);
+            let buf = heap.alloc(stride as usize * mid.1 as usize * 3 / 2)?;
+            let target = self.import(buf.fd(), [mid.0, mid.1, stride, mid.1], NV12)?;
+            *scratch = Some(Scratch { target, buf });
+        }
+        let Some(s) = scratch.as_ref() else {
+            bail!("no scratch picture");
+        };
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width: mid.0 as i32,
+            height: mid.1 as i32,
+        };
+        let first = std::time::Instant::now();
+        self.blit(p, src, &s.target, whole)?;
+        let first_ms = ms(first);
+        let inner = Picture {
+            fd: s.buf.fd(),
+            width: mid.0,
+            height: mid.1,
+            hor_stride: s.target.size[2],
+            ver_stride: mid.1,
+            full_range: p.full_range,
+        };
+        let second = std::time::Instant::now();
+        self.blit(&inner, whole, t, dst)?;
+        Ok(vec![first_ms, ms(second)])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok(src: (u32, u32), dst: (u32, u32), mid: Option<(u32, u32)>) {
+        if let Some(m) = mid {
+            assert!(m.0 % 2 == 0 && m.1 % 2 == 0, "{m:?}");
+            assert!(fits(src, m) && fits(m, dst), "{src:?} -> {m:?} -> {dst:?}");
+        } else {
+            assert!(fits(src, dst));
+        }
+    }
+
+    #[test]
+    fn scales_past_16x_take_two_even_steps_in_range() {
+        let cases = [
+            ((1920, 1080), (178, 100), None),
+            ((2560, 1920), (134, 100), Some((640, 480))),
+            ((3840, 2160), (178, 100), Some((960, 540))),
+            ((1920, 1080), (640, 360), None),
+            ((5120, 5120), (320, 320), Some((1280, 1280))),
+            ((32, 32), (640, 640), Some((144, 144))),
+        ];
+        for (src, dst, want) in cases {
+            let mid = intermediate(src, dst).expect("plannable");
+            assert_eq!(mid, want, "{src:?} -> {dst:?}");
+            ok(src, dst, mid);
+        }
+        assert!(intermediate((8192, 8192), (2, 2)).is_err());
     }
 }
