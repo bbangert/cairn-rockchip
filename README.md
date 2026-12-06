@@ -3,8 +3,11 @@
 The Rockchip board for [Cairn](https://github.com/bbangert/cairn-nvr): MPP
 hardware decode and RGA scaling for `decoder: rkmpp`, and the RKNN engine for
 `backend: rknn`, as the OTP application `cairn_rockchip` and its NIF. Measured
-on the RK3566 of the HA Green; the profile it ships, `rk3566-tier1`, carries
-that board's budgets (`docs/evidence/rk3566-capacity-20261126.md`).
+on the RK3566 of the HA Green; the profiles it ships carry that board's
+budgets: `rk3566-tier1`, the YOLOv9 ladder
+(`docs/evidence/rk3566-yolov9-20261205.md`), and `rk3566-tier1-yolox`, the
+YOLOX ladder that had the name before it
+(`docs/evidence/rk3566-capacity-20261126.md`).
 
 What the board adds to a profile — `backend: rknn`, `decoder: rkmpp`, CPU
 twins, which families convert — is [docs/profiles.md](docs/profiles.md); the
@@ -86,8 +89,9 @@ cells run on the board.
 `CORE_REF` without its `v` (`tools/core-ref.sh`). It adds the MPP and librga
 userspace (cross-built from pinned source, MPP without its ION allocator),
 the board directory with `CAIRN_BOARD_DIR` pointing at it, the probe on the
-`PATH`, and the CPU twins: the profile's two Megvii exports and the tiny
-file at 640. It takes its versions as build
+`PATH`, and the YOLOX CPU twins: the two Megvii exports
+`rk3566-tier1-yolox` names (`rk3566-tier1` names the yolox_s one) and the
+tiny file at 640. It takes its versions as build
 arguments and has no defaults for them:
 
 ```sh
@@ -183,13 +187,16 @@ Rockchip's runtime and the models are fetched, not carried:
   downloads it at first start from Rockchip's `rknn-toolkit2` repository, at
   the commit and sha256 `Cairn.Rockchip.Board.artifacts/1` pins, and points
   `CAIRN_RKNN_LIBRARY` at it.
-- **The `.rknn` rungs** of `rk3566-tier1` are fetched the same way from the
-  `models-rk3566-1` release of cairn-nvr, each pinned by its `sha256:` in
-  `priv/profiles/rk3566-tier1.yml`. Their CPU twins and labels are named
-  relative to the node's working directory (`models/`). Core's base image
-  provides the labels and not the twins: an image for this board adds
-  Megvii's two YOLOX ONNX exports (`tools/rknn-export/README.md`, Apache
-  rungs).
+- **The `.rknn` rungs** are fetched the same way, each pinned by its
+  `sha256:` in its profile under `priv/profiles/`: the YOLOX rungs from the
+  `models-rk3566-1` release of cairn-nvr, and the YOLOv9 rungs of
+  `rk3566-tier1` with their FP32 CPU twins from release `rk3566-yolov9-1`
+  of [bbangert/cairn-models](https://github.com/bbangert/cairn-models),
+  whose README carries their provenance note. The YOLOX rungs' CPU twins
+  and the labels are named relative to the node's working directory
+  (`models/`). Core's base image provides the labels and not the twins: an
+  image for this board adds Megvii's two YOLOX ONNX exports
+  (`tools/rknn-export/README.md`, Apache rungs).
 - No `rknn_api.h` or other Rockchip header, and no MPP or librga source: the
   NIF transcribes the calls it makes and opens librknnrt, MPP and librga with
   `dlopen` at run time; MPP and librga are the board's userspace.

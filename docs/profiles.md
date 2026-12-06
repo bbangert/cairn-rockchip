@@ -108,28 +108,31 @@ context. Contexts of one model overlap on the RK3566, so the engine holds
 three and passes from different cameras run on whichever is free; the
 count is the board's (`CONTEXTS` in `native/cairn_rockchip/src/rknn.rs`),
 and nothing in a profile can change it — there is no batch size and no
-concurrency field. `rk3566-tier1`'s yolox_s budget is measured at three
-contexts and its yolox_tiny budget at two; at three no decoder dropped a
-sample at that count
+concurrency field. `rk3566-tier1`'s budgets are measured at three contexts
+([`docs/evidence/rk3566-yolov9-20261205.md`](evidence/rk3566-yolov9-20261205.md));
+`rk3566-tier1-yolox`'s yolox_s budget at three and its yolox_tiny budget at
+two, and at three no decoder dropped a sample at that count
 ([`docs/evidence/rk3566-capacity-20261126.md`](evidence/rk3566-capacity-20261126.md)).
 Measure a budget for your own rknn ladder at the engine's count.
 
-A measurement records the CPU governor it ran under; RK3566's budgets were
-taken at the CPU governor as found, `schedutil`.
+A measurement records the CPU governor it ran under: `rk3566-tier1`'s
+budgets were taken at `performance`, `rk3566-tier1-yolox`'s at the governor
+as found, `schedutil`. This add-on sets none.
 
-## `rk3566-tier1`
+## `rk3566-tier1` and `rk3566-tier1-yolox`
 
-The profile this board ships, in `priv/profiles/`, with its reasoning in the
-file:
+The profiles this board ships, in `priv/profiles/`, with their reasoning in
+the files:
 
-| backend | rate | stages | notes |
-|---|---|---|---|
-| `rknn` | derived per rung | none (tier 1) | two fetched Apache YOLOX rungs with baked CPU twins, `decoder: rkmpp`, claim 13 cameras; boundary-measured, yolox_s at three contexts and yolox_tiny at two ([`docs/evidence/rk3566-capacity-20261126.md`](evidence/rk3566-capacity-20261126.md)) |
+| profile | backend | rate | stages | notes |
+|---|---|---|---|---|
+| `rk3566-tier1` | `rknn` | derived per rung | none (tier 1) | five fetched rungs, best accuracy first: YOLOv9-m, -s at 640, yolox_s at 640, YOLOv9-t at 640 and at 640×384; the YOLOv9 rungs' CPU twins fetched, yolox_s's baked; `decoder: rkmpp`; claims 15 cameras; boundary-measured at three contexts ([`docs/evidence/rk3566-yolov9-20261205.md`](evidence/rk3566-yolov9-20261205.md)) |
+| `rk3566-tier1-yolox` | `rknn` | derived per rung | none (tier 1) | the YOLOX ladder that was `rk3566-tier1` before the YOLOv9 one: two fetched Apache YOLOX rungs with baked CPU twins, `decoder: rkmpp`, claims 13 cameras; yolox_s at three contexts and yolox_tiny at two ([`docs/evidence/rk3566-capacity-20261126.md`](evidence/rk3566-capacity-20261126.md)) |
 
-It is `experimental: true` because `rknn` has not proven out in soak: a group
-naming it needs your `allow_experimental: true`. For a ladder file of your
-own it is the worked example of budget provenance: both budgets measured,
-each note naming its runs.
+Both are `experimental: true` because `rknn` has not proven out in soak: a
+group naming one needs your `allow_experimental: true`. For a ladder file of
+your own they are the worked example of budget provenance: every budget
+measured, each note naming its runs.
 
 ## Messages about `rknn` and `rkmpp`
 
@@ -157,7 +160,7 @@ plugin detect: profile my-board runs backend rknn, whose artifact the CPU
 plugin detect: profile my-board runs backend "rknn", which needs librknnrt.so,
   not downloaded yet: the last fetch failed: <why> — the download is retried
   until it succeeds; no camera can run on this group before then
-plugin detect: profile rk3566-tier1 needs yolox_s_640_i8.rknn (ladder rung 1),
+plugin detect: profile rk3566-tier1 needs yolov9_m_640_i8.rknn (ladder rung 1),
   not downloaded yet: the fetch has not been tried — the download is retried
   until it succeeds; no camera can run on this group before then
 ```

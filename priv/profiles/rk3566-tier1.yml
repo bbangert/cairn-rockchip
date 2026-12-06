@@ -1,25 +1,27 @@
-# Rockchip RK3566 (HA Green): two Apache YOLOX rungs, INT8 for the NPU
-# (rknn-toolkit2 2.3.2, tools/rknn-export). No release carries them: the
-# artifact store fetches each from its `url:` at first start and the rung
-# is usable once the file hashes to its `sha256:`. While one is missing, a
-# config whose cameras run this profile is refused, naming it.
+# Rockchip RK3566 (HA Green): four YOLOv9 rungs exported from
+# MultimediaTechLab/YOLO, and yolox_s, INT8 for the NPU (rknn-toolkit2
+# 2.3.2, tools/rknn-export). No release carries them:
+# the artifact store fetches each from its `url:` at first start and the
+# rung is usable once the file hashes to its `sha256:`. While one is
+# missing, a config whose cameras run this profile is refused, naming it.
+# The YOLOv9 rungs' CPU twins are fetched the same way; yolox_s's is baked.
+# The two-rung YOLOX ladder this replaced is `rk3566-tier1-yolox`.
 #
-# Budgets are boundary runs on the board in the release's own VM, gate
-# open at 2 fps: the most cameras that each kept their full rate through two
-# 300 s cells, times the 1.875/s floor rate. yolox_s's count is read at the
-# engine's three contexts (rknn.rs `CONTEXTS`); the 416 rung's is read at
-# two, and three take every sample from it
-# (docs/evidence/rk3566-capacity-20261126.md, whose cell names these are).
-# They are taken at the CPU governor as found, `schedutil`; this add-on sets
-# none.
+# The YOLOv9 files are release `rk3566-yolov9-1` of bbangert/cairn-models,
+# whose README records their source commit, checkpoints and build settings.
+# AP figures are INT8 COCO val2017 in the toolkit's simulator under the
+# reference rules, not the wire's (core's NMS and caps score lower).
+#
+# Budgets are boundary runs on the board in the release's own VM, three
+# contexts, gate open at 2 fps: the most cameras at which every camera read
+# all 552 samples in each of two 300 s cells, times the 1.875/s floor rate
+# (docs/evidence/rk3566-yolov9-20261205.md). They are taken
+# at the CPU governor `performance`; this add-on sets none, so a board left
+# at `schedutil` may hold fewer.
 #
 # Two different models loaded together ran in lockstep in the bring-up
 # benches, each at the same pass rate. No rung is budgeted for that: a
 # config whose cameras ask for different models is refused.
-#
-# yolox_tiny at 640 is not a rung: at one context it holds four cameras and
-# misses five, as yolox_s does at one, so no fleet would select it
-# (docs/evidence/rk3566-capacity-20261118.md). It is not measured at more.
 #
 # experimental: true because rknn has not soaked (D-P10); a group naming
 # this profile also needs `allow_experimental: true`. AGPL pack rungs are
@@ -27,31 +29,63 @@
 experimental: true
 tier: 1
 backend: rknn
-model_profile: yolox
+model_profile: yolov9split
 model_ladder:
-  # Best accuracy (40.5 paper mAP). measured: 6 cameras clean
-  # (b-k3-s640-r1-6cam-1795676617, b-k3-s640-r2-6cam-1795676943), 7 miss
-  # (b-k3-s640-r1-7cam-1795677269, b-k3-s640-r2-7cam-1795677595).
+  # Best accuracy (50.82 AP). measured: 2 cameras clean
+  # (p5-v9m-2cam-r1-2cam-1796504781, p5-v9m-2cam-r2-2cam-1796505441), 3 miss
+  # (p5-v9m-3cam-r1-3cam-1796505112, p5-v9m-3cam-r2-3cam-1796505769).
+  - sha256: 818de1e1fb35cc926120072d6293824ed376233987a3784e872dd9ce705c9972
+    url: https://github.com/bbangert/cairn-models/releases/download/rk3566-yolov9-1/yolov9_m_640_i8.rknn
+    twin_sha256: bd3721696008a7926733cd2acaf3891db107fb3f746d9d088dd701e3a036bf96
+    twin_url: https://github.com/bbangert/cairn-models/releases/download/rk3566-yolov9-1/yolov9_m_640.onnx
+    input_size: 640
+    engine_budget: 3.75
+  # 46.18 AP. measured: 6 cameras clean (p5-v9s-6cam-r1-6cam-1796506427,
+  # p5-v9s-6cam-r2-6cam-1796507085), 7 miss (p5-v9s-7cam-r1-7cam-1796506756,
+  # p5-v9s-7cam-r2-7cam-1796507413).
+  - sha256: bde9b5161157e3c3b553151d05f41d12c1db54fb65d39fc7f43284b51b323c55
+    url: https://github.com/bbangert/cairn-models/releases/download/rk3566-yolov9-1/yolov9_s_640_i8.rknn
+    twin_sha256: cb0df642b54f5ff738d17d51208027aa5ed4df40be66bccc43bd4adcefc0baa5
+    twin_url: https://github.com/bbangert/cairn-models/releases/download/rk3566-yolov9-1/yolov9_s_640.onnx
+    input_size: 640
+    engine_budget: 11.25
+  # 40.5 paper mAP (float; its INT8 AP is not measured), the same file as
+  # rk3566-tier1-yolox's top rung. measured: 7 cameras clean
+  # (p5-s640-7cam-r1-7cam-1796508072, p5-s640-7cam-r2-7cam-1796508729), 8 miss
+  # (p5-s640-8cam-r1-8cam-1796508401, p5-s640-8cam-r2-8cam-1796509058). It
+  # held one camera fewer at schedutil on core 0.1.10.
   - sha256: c61524bca75d6f5df3fd255c8f27b5eaca544c94cbd05d4ce835a82a48733282
     url: https://github.com/bbangert/cairn-nvr/releases/download/models-rk3566-1/yolox_s_640_i8.rknn
     model:
       onnx: models/yolox_s.onnx
+    model_profile: yolox
     input_size: 640
-    engine_budget: 11.25
-  # measured: 13 cameras, every one at 552 at two contexts
-  # (b-k2-t416-r1-13cam-1795678558, b-k2-t416-r2-13cam-1795678884). At three
-  # (b-k3-t416-r1-13cam-1795679847, b-k3-t416-r2-13cam-1795680172) no
-  # decoder replaced a sample, so the engine took every one offered; one
-  # camera's sampler took 549 of 552 in each window. 14 and 16 also replace
-  # none, with up to six cameras sampling 548-550; 13 is the most two contexts read clean.
-  - sha256: 832df464bc84259d8d612bb7e9d4f6dd8573acb94f9847e051cce4c438c78304
-    url: https://github.com/bbangert/cairn-nvr/releases/download/models-rk3566-1/yolox_tiny_416_i8.rknn
-    model:
-      onnx: models/yolox_tiny.onnx
-    input_size: 416
-    engine_budget: 24.375
-# The 416 rung's thirteen measured cameras.
-supported_cameras: 13
+    engine_budget: 13.125
+  # 37.90 AP. measured: 11 cameras clean (p5-v9t-11cam-r1-11cam-1796509716,
+  # p5-v9t-11cam-r2-11cam-1796510374), 12 miss
+  # (p5-v9t-12cam-r1-12cam-1796510045, p5-v9t-12cam-r2-12cam-1796510703).
+  - sha256: 473e124391b35086982345694b477b709d687e640afd8cf475ec5e67f8add8ae
+    url: https://github.com/bbangert/cairn-models/releases/download/rk3566-yolov9-1/yolov9_t_640_i8.rknn
+    twin_sha256: 774f969eed6930830400e5297441066c8a1d3f120810670fb9b07fca8ee489d5
+    twin_url: https://github.com/bbangert/cairn-models/releases/download/rk3566-yolov9-1/yolov9_t_640.onnx
+    input_size: 640
+    engine_budget: 20.625
+  # 35.51 AP at 640x384, which COCO's mostly 4:3 images do not compare with
+  # the 640 figure. measured: 15 cameras clean
+  # (p5-v9t384-15cam-r1-15cam-1796511361, p5-v9t384-15cam-r2-15cam-1796514100),
+  # 19 miss (p5-v9t384-19cam-r1-19cam-1796515087,
+  # p5-v9t384-19cam-r2-19cam-1796515745). At 16, 17 and 18 no decoder
+  # replaced a sample, but in one cell at each some cameras' samplers took
+  # 548 of 552: the engine's own limit is 18 x 1.875 = 33.75, and the budget
+  # keeps to the count every camera read in full.
+  - sha256: c58256dfc09f20cddafb1e97f6dc6127d83a0a41453a4e3c3de2de2416894409
+    url: https://github.com/bbangert/cairn-models/releases/download/rk3566-yolov9-1/yolov9_t_640x384_i8.rknn
+    twin_sha256: 3aa47d41705a1dce2879b39fa7ad40a9e042d6303f737fdc398f2a09ffd9d1c3
+    twin_url: https://github.com/bbangert/cairn-models/releases/download/rk3566-yolov9-1/yolov9_t_640x384.onnx
+    input_size: 640x384
+    engine_budget: 28.125
+# The bottom rung's 15 x 1.875; a sixteenth camera is refused.
+supported_cameras: 15
 # MPP decode and RGA scale. Named because a named decoder is a requirement:
 # without the device nodes detection stops and says so, rather than
 # decoding in software on the cores the rest of the pipeline needs.

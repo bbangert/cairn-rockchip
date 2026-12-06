@@ -225,8 +225,9 @@ need /opt/rockchip/lib/librockchip_mpp.so.1 \
 EOS
 
 # FP32 YOLOX exports (Apache-2.0). The two Megvii published are the CPU
-# twins of rk3566-tier1's rungs, whose `.rknn` files the release fetches at
-# first start; the third is derived from the tiny file (below).
+# twins of rk3566-tier1-yolox's rungs and of rk3566-tier1's yolox_s rung;
+# the release fetches every `.rknn`, and the YOLOv9 twins, at first start.
+# The third is derived from the tiny file (below).
 RUN <<'EOS'
 set -eux
 [ "$TARGETARCH" = "arm64" ] || exit 0
@@ -285,6 +286,7 @@ grep -qxF "{board, 'Elixir.Cairn.Rockchip.Board'}." /board/board.manifest
 grep -qxF "{contract, $CAIRN_CONTRACT}." /board/board.manifest
 test -f /board/lib/cairn_rockchip-*/priv/native/libcairn_rockchip.so
 test -f /board/lib/cairn_rockchip-*/priv/profiles/rk3566-tier1.yml
+test -f /board/lib/cairn_rockchip-*/priv/profiles/rk3566-tier1-yolox.yml
 EOS
 
 # ---------------------------------------------------------------------------
