@@ -12,6 +12,8 @@ mod sys;
 use std::ffi::{c_int, CStr, OsString};
 use std::os::fd::RawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{bail, ensure, Result};
 
@@ -35,6 +37,24 @@ fn text(ptr: *const std::ffi::c_char) -> String {
         .collect()
 }
 
+/// `--rga-lock`: one process-wide lock around every librga call, so the
+/// context threads' blits never overlap. Whether librga needs it is what the
+/// switch is for.
+static LOCK_ON: AtomicBool = AtomicBool::new(true);
+static LOCK: Mutex<()> = Mutex::new(());
+
+pub fn set_lock(on: bool) {
+    LOCK_ON.store(on, Relaxed);
+}
+
+pub fn lock_on() -> bool {
+    LOCK_ON.load(Relaxed)
+}
+
+fn guard() -> Option<MutexGuard<'static, ()>> {
+    lock_on().then(|| LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 #[derive(Clone, Copy)]
 pub struct Rga {
     lib: sys::Library,
@@ -55,12 +75,15 @@ pub struct Picture {
 pub struct Target {
     lib: sys::Library,
     handle: sys::Handle,
+    /// A blit's own source import is released under the blit's guard.
+    guarded: bool,
     pub size: [u32; 4],
     pub format: c_int,
 }
 
 impl Drop for Target {
     fn drop(&mut self) {
+        let _g = if self.guarded { guard() } else { None };
         // SAFETY: a handle `importbuffer_fd` returned, released once.
         unsafe { (self.lib.release)(self.handle) };
     }
@@ -97,6 +120,17 @@ impl Rga {
     /// `size` is width, height and their strides in pixels; the kernel
     /// refuses a dma-buf smaller than the strides need.
     pub fn import(&self, fd: RawFd, size: [u32; 4], format: c_int) -> Result<Target> {
+        let _g = guard();
+        self.import_unguarded(fd, size, format, true)
+    }
+
+    fn import_unguarded(
+        &self,
+        fd: RawFd,
+        size: [u32; 4],
+        format: c_int,
+        guarded: bool,
+    ) -> Result<Target> {
         let mut param = sys::HandleParam {
             width: size[2],
             height: size[3],
@@ -114,6 +148,7 @@ impl Rga {
         Ok(Target {
             lib: self.lib,
             handle,
+            guarded,
             size,
             format,
         })
@@ -128,6 +163,7 @@ impl Rga {
     /// Every byte of `rect` to `value`; the order of the channels is moot.
     pub fn fill(&self, t: &Target, rect: Rect, value: u8) -> Result<()> {
         let color = (u32::from(value) * 0x0101_0101) as c_int;
+        let _g = guard();
         // SAFETY: the buffer wraps a live handle; synchronous.
         let status = unsafe { (self.lib.fill)(self.wrap(t), rect, color, 1) };
         self.check("imfill_t", status)
@@ -137,7 +173,9 @@ impl Rga {
     /// picture's own BT.601 range, as the software path's swscale converts.
     pub fn blit(&self, p: &Picture, src: Rect, t: &Target, dst: Rect) -> Result<()> {
         let size = [p.width, p.height, p.hor_stride, p.ver_stride];
-        let source = self.import(p.fd, size, NV12)?;
+        // Declared before `source`, so it is dropped after its release.
+        let _g = guard();
+        let source = self.import_unguarded(p.fd, size, NV12, false)?;
         let mut d = self.wrap(t);
         if t.format != NV12 {
             d.color_space_mode = if p.full_range {

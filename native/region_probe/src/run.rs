@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 
 use crate::board::dma::{DmaBuf, DmaHeap};
 use crate::board::mpp::{Frame, MppDecoder, Put};
-use crate::card::{letterbox_crop, region_crop, Job, Pool};
+use crate::card::{collect, letterbox_crop, region_crop, Job, Pool};
 use crate::geometry::{percentile, round_to};
 use crate::motion::size_for;
 use crate::pipeline::{Mapping, Pipeline};
@@ -264,8 +264,13 @@ impl State<'_> {
         let (mut crop_ms, mut card_ms) = (0.0, 0.0);
         // Every job answers before any error is raised: until then the
         // contexts may still be reading the frame this call holds.
+        let n = maps.len() + usize::from(full_map.is_some());
+        let pools: Vec<&Pool> = [Some(self.region), self.full]
+            .into_iter()
+            .flatten()
+            .collect();
         let mut failed = None;
-        for d in done {
+        for d in collect(&done, n, &pools)? {
             crop_ms += d.blit_ms;
             card_ms += d.run_ms;
             match d.rows {
@@ -396,11 +401,11 @@ pub fn run(o: &Opts) -> Result<()> {
     );
     let cpu0 = cpu_seconds();
     let hw = crate::hw(o)?;
-    let region = Pool::open("region", &hw, &o.model, &o.masks)?;
+    let region = Pool::open("region", &hw, &o.model, &o.masks, true)?;
     let full = o
         .full_model
         .as_ref()
-        .map(|m| Pool::open("full", &hw, m, &o.full_masks))
+        .map(|m| Pool::open("full", &hw, m, &o.full_masks, true))
         .transpose()?;
     let mut dec = MppDecoder::open()?;
     let out = o

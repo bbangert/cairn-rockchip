@@ -151,7 +151,8 @@ unsafe impl Send for Card {}
 
 impl Card {
     /// A context on one core with the model loaded and its output memory.
-    pub fn open(lib: Library, model: &Path, mask: u32) -> Result<Self> {
+    /// `step` hears each call before it is made, so a hang names its call.
+    pub fn open(lib: Library, model: &Path, mask: u32, step: &dyn Fn(&str)) -> Result<Self> {
         let weight = model.with_extension("weight");
         let path = |p: &Path| {
             CString::new(p.as_os_str().as_encoded_bytes())
@@ -161,6 +162,7 @@ impl Card {
         let mut ctx: sys::Context = 0;
         // SAFETY: zeroed is the documented "only one device" request.
         let mut ext: sys::InitExtend = unsafe { std::mem::zeroed() };
+        step("rknn3_init…");
         // SAFETY: two live out-structs.
         check("rknn3_init", unsafe { (lib.init)(&mut ctx, &mut ext) })?;
         // The context is destroyed by `Drop` from here on.
@@ -178,6 +180,7 @@ impl Card {
             stride: 0,
             target: None,
         };
+        step("rknn3_load_model_from_path…");
         // SAFETY: a live context and two C strings.
         let status = unsafe { (lib.load_model_from_path)(ctx, m.as_ptr(), w.as_ptr()) };
         check(
@@ -191,11 +194,13 @@ impl Card {
         // SAFETY: plain data, every field zero but the mask.
         let mut config: sys::Config = unsafe { std::mem::zeroed() };
         config.run_core_mask = mask;
+        step("rknn3_model_init…");
         // SAFETY: a live context and config.
         check(
             &format!("rknn3_model_init(core mask {mask:#04x})"),
             unsafe { (lib.model_init)(ctx, &mut config) },
         )?;
+        step("rknn3_query…");
         let mut io = sys::InputOutputNum::default();
         card.query(sys::QUERY_IN_OUT_NUM, &mut io)?;
         ensure!(
@@ -237,6 +242,7 @@ impl Card {
         let size = o
             .aligned_size
             .max(u64::from(o.n_elems) * if o.dtype == sys::TENSOR_FLOAT16 { 2 } else { 4 });
+        step("rknn3_create_mem (output)…");
         card.out_mem = card.create_mem(size, o.core_id)?;
         Ok(card)
     }
@@ -371,6 +377,7 @@ impl Card {
         rga: &Rga,
         heap: &DmaHeap,
         mode: InputMode,
+        step: &dyn Fn(&str),
     ) -> Result<(InputMode, Vec<String>)> {
         let order = match mode {
             InputMode::Auto => vec![InputMode::MemFd, InputMode::FromFd, InputMode::Copy],
@@ -378,6 +385,7 @@ impl Card {
         };
         let mut failed = Vec::new();
         for m in order {
+            step(&format!("input memory {}…", m.name()));
             match self.try_bind(rga, heap, m) {
                 Ok(()) => return Ok((m, failed)),
                 Err(err) => failed.push(format!("{}: {err:#}", m.name())),

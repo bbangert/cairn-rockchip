@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::board::dma::DmaHeap;
 use crate::board::mpp::{Frame, MppDecoder, Put};
-use crate::card::{letterbox_crop, region_crop, Crop, Hw, Job, Pool};
+use crate::card::{collect, letterbox_crop, region_crop, Crop, Hw, Job, Pool};
 use crate::geometry::{round_to, Row};
 use crate::rga::{Picture, Rect, Rga, RGB888};
 use crate::rknn3::{Card, InputMode};
@@ -20,6 +20,7 @@ use crate::run::{picture, split_aus, MotionBlit};
 use crate::Opts;
 
 fn step<T>(failed: &mut usize, name: &str, f: impl FnOnce() -> Result<(T, String)>) -> Option<T> {
+    println!("---- {name}");
     let t = Instant::now();
     match f() {
         Ok((v, detail)) => {
@@ -143,9 +144,10 @@ fn one_context(
     crop: Crop,
     mode: InputMode,
 ) -> Result<((Vec<Row>, f64), String)> {
-    let mut card = Card::open(hw.lib, model, 0x01)?;
+    let echo = |at: &str| println!("  ctx 0 (0x01): {at}");
+    let mut card = Card::open(hw.lib, model, 0x01, &echo)?;
     let info = card.info();
-    let (bound, _) = card.bind(&hw.rga, heap, mode)?;
+    let (bound, _) = card.bind(&hw.rga, heap, mode, &echo)?;
     let target = card.target.as_ref().context("no input target")?;
     hw.rga.fill(target, full(card.side), 0)?;
     hw.rga.blit(p, crop.src, target, crop.dst)?;
@@ -196,9 +198,10 @@ fn parallel(p: &Picture, work: &[(&Pool, Crop, usize)]) -> Result<(Vec<Vec<Vec<R
         }
     }
     drop(reply);
+    let pools: Vec<&Pool> = work.iter().map(|w| w.0).collect();
     let mut rows = vec![Vec::new(); index];
     let mut errors = Vec::new();
-    for d in done {
+    for d in collect(&done, index, &pools)? {
         match d.rows {
             Ok(r) => rows[d.index] = r,
             Err(e) => errors.push(format!("{e:#}")),
@@ -282,48 +285,66 @@ pub fn selftest(o: &Opts) -> Result<bool> {
             one_ms.get_or_insert(per);
         }
     }
+    // The contexts in parallel, one cause at a time against the arrangement
+    // closest to the prototype's (contexts made one by one, one RGA call at
+    // a time, the input copied).
     let n = o.selftest_passes;
-    let region = step(
-        &mut failed,
-        &format!("card {} contexts in parallel", o.masks.len()),
-        || {
-            let pool = Pool::open("region", &hw, &o.model, &o.masks)?;
-            let jobs = n * o.masks.len();
+    let k = o.masks.len();
+    let matrix = [
+        (true, true, InputMode::Copy),
+        (true, true, InputMode::MemFd),
+        (true, false, InputMode::Copy),
+        (false, true, InputMode::Copy),
+    ];
+    for (serial, rga_lock, input) in matrix {
+        let name = format!(
+            "card {k} contexts in parallel [ctx-init {}, rga-lock {}, input {}]",
+            if serial { "serial" } else { "parallel" },
+            if rga_lock { "on" } else { "off" },
+            input.name()
+        );
+        crate::rga::set_lock(rga_lock);
+        let cfg = Hw {
+            serial_init: serial,
+            input,
+            ..hw.clone()
+        };
+        step(&mut failed, &name, || {
+            let pool = Pool::open("region", &cfg, &o.model, &o.masks, true)?;
+            let jobs = n * k;
             let (rows, secs) = parallel(&p, &[(&pool, crop, jobs)])?;
             let rate = jobs as f64 / secs;
             let same = rows[0].iter().all(|r| *r == rows[0][0]);
             let x = one_ms.map(|m| round_to(rate * m / 1e3, 2));
             let detail = format!(
-            "{jobs} passes in {:.0} ms = {rate:.1} passes/s (x{x:?} of one context); identical rows: {same}; {}",
-            secs * 1e3,
-            pool.report()
+                "{jobs} passes in {:.0} ms = {rate:.1} passes/s (x{x:?} of one context); identical rows: {same}; {}",
+                secs * 1e3,
+                pool.report()
+            );
+            Ok(((), detail))
+        });
+    }
+    crate::rga::set_lock(o.rga_lock);
+    if let Some(model) = &o.full_model {
+        let name = format!(
+            "full model on {:#04x?} beside {k} region contexts (the flags' settings)",
+            o.full_masks
         );
-            Ok((pool, detail))
-        },
-    );
-    if let (Some(model), Some(region)) = (&o.full_model, &region) {
-        step(
-            &mut failed,
-            &format!(
-                "full model on {:#04x?} beside the region contexts",
-                o.full_masks
-            ),
-            || {
-                let full = Pool::open("full", &hw, model, &o.full_masks)?;
-                let lb = letterbox_crop(w, h, full.side).0;
-                let jobs = n * o.full_masks.len();
-                let (rows, secs) =
-                    parallel(&p, &[(&full, lb, jobs), (region, crop, n * o.masks.len())])?;
-                let detail = format!(
-                    "{jobs} full and {} region passes in {:.0} ms; full {}; {}",
-                    rows[1].len(),
-                    secs * 1e3,
-                    rows_text(&rows[0][0]),
-                    full.report()
-                );
-                Ok(((), detail))
-            },
-        );
+        step(&mut failed, &name, || {
+            let region = Pool::open("region", &hw, &o.model, &o.masks, true)?;
+            let full = Pool::open("full", &hw, model, &o.full_masks, true)?;
+            let lb = letterbox_crop(w, h, full.side).0;
+            let jobs = n * o.full_masks.len();
+            let (rows, secs) = parallel(&p, &[(&full, lb, jobs), (&region, crop, n * k)])?;
+            let detail = format!(
+                "{jobs} full and {} region passes in {:.0} ms; full {}; {}",
+                rows[1].len(),
+                secs * 1e3,
+                rows_text(&rows[0][0]),
+                full.report()
+            );
+            Ok(((), detail))
+        });
     }
     println!("{failed} step(s) failed");
     Ok(failed == 0)

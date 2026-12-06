@@ -4,10 +4,11 @@
 //! from the decoded picture into the context's input memory, then the pass.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -89,13 +90,16 @@ pub fn letterbox_crop(w: f64, h: f64, side: u32) -> (Crop, Mapping) {
 }
 
 /// What every context needs: the libraries, the dma-heap its input buffers
-/// come from, and how its input reaches the card.
+/// come from, how its input reaches the card, whether contexts are created
+/// one at a time, and how long a pool may sit without progress.
 #[derive(Clone)]
 pub struct Hw {
     pub lib: Library,
     pub rga: Rga,
     pub heap: PathBuf,
     pub input: InputMode,
+    pub serial_init: bool,
+    pub watchdog: Duration,
 }
 
 pub struct Job {
@@ -112,13 +116,69 @@ pub struct Done {
     pub run_ms: f64,
 }
 
+/// One context behind a pool thread: the card, or a test's fake.
+pub trait Context: Send {
+    fn side(&self) -> u32;
+    fn mode(&self) -> &'static str;
+    /// One job: its rows, blit ms and run ms; `step` hears each part before
+    /// it starts.
+    fn pass(&mut self, job: &Job, step: &dyn Fn(&str)) -> (Result<Vec<Row>>, f64, f64);
+}
+
+/// Opens slot `i`'s context on `mask`, reporting each call to `step`.
+pub type Opener = Arc<dyn Fn(usize, u32, &dyn Fn(&str)) -> Result<Box<dyn Context>> + Send + Sync>;
+
 #[derive(Debug, Default, Clone)]
 struct Stats {
     mask: u32,
-    mode: String,
+    mode: &'static str,
     passes: u64,
     blit_ms: f64,
     run_ms: f64,
+    /// What the context is doing now, or last did.
+    at: String,
+}
+
+/// Every context's counters and current step, and when any step last
+/// changed: what the watchdog reads.
+struct Shared {
+    name: String,
+    stats: Vec<Stats>,
+    moved: Instant,
+    /// Opening steps are printed as they start; passes after the first are not.
+    echo: bool,
+}
+
+impl Shared {
+    fn step(&mut self, slot: usize, at: &str, loud: bool) {
+        self.stats[slot].at = at.into();
+        self.moved = Instant::now();
+        if self.echo && loud {
+            println!(
+                "  {} ctx {slot} ({:#04x}): {at}",
+                self.name, self.stats[slot].mask
+            );
+        }
+    }
+
+    fn where_(&self) -> String {
+        let at: Vec<String> = self
+            .stats
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                format!(
+                    "ctx {i} ({:#04x}) at {:?}, {} passes",
+                    s.mask, s.at, s.passes
+                )
+            })
+            .collect();
+        at.join("; ")
+    }
+}
+
+fn lock(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub struct Pool {
@@ -126,29 +186,44 @@ pub struct Pool {
     pub side: u32,
     tx: Option<Sender<Job>>,
     workers: Vec<JoinHandle<()>>,
-    stats: Arc<Mutex<Vec<Stats>>>,
+    shared: Arc<Mutex<Shared>>,
+    watchdog: Duration,
+    /// Set when the watchdog fired: its threads are left, not joined.
+    hung: AtomicBool,
 }
 
-fn work(
-    mut card: Card,
+/// The card behind [`Context`]: one RGA blit into its input, then the run.
+struct CardContext {
+    card: Card,
     rga: Rga,
-    jobs: &Mutex<Receiver<Job>>,
-    stats: &Mutex<Vec<Stats>>,
-    slot: usize,
-) {
-    let full = rect(0.0, 0.0, f64::from(card.side), f64::from(card.side));
-    // The pad around the last partial blit, still in the input.
-    let mut padded: Option<Crop> = None;
-    loop {
-        let job = match jobs.lock() {
-            Ok(rx) => rx.recv(),
-            Err(_) => return,
-        };
-        let Ok(job) = job else { return };
+    mode: &'static str,
+    /// The pad around the last partial blit, still in the input.
+    padded: Option<Crop>,
+}
+
+impl Context for CardContext {
+    fn side(&self) -> u32 {
+        self.card.side
+    }
+
+    fn mode(&self) -> &'static str {
+        self.mode
+    }
+
+    fn pass(&mut self, job: &Job, step: &dyn Fn(&str)) -> (Result<Vec<Row>>, f64, f64) {
+        let full = rect(
+            0.0,
+            0.0,
+            f64::from(self.card.side),
+            f64::from(self.card.side),
+        );
+        let (c, rga) = (job.crop, self.rga);
+        step("blit…");
         let started = Instant::now();
-        let c = job.crop;
+        let padded = self.padded;
         let blit = (|| {
-            let target = card
+            let target = self
+                .card
                 .target
                 .as_ref()
                 .ok_or_else(|| anyhow!("no input bound"))?;
@@ -157,17 +232,41 @@ fn work(
             }
             rga.blit(&job.picture, c.src, target, c.dst)
         })();
-        padded = (c.dst != full).then_some(c);
+        self.padded = (c.dst != full).then_some(c);
         let blit_ms = started.elapsed().as_secs_f64() * 1e3;
+        step("run…");
         let ran = Instant::now();
-        let rows = blit.and_then(|()| card.run());
-        let run_ms = ran.elapsed().as_secs_f64() * 1e3;
-        if let Ok(mut s) = stats.lock() {
-            s[slot].passes += 1;
-            s[slot].blit_ms += blit_ms;
-            s[slot].run_ms += run_ms;
+        let rows = blit.and_then(|()| self.card.run());
+        let rows = rows.map_err(|e| anyhow!("mask {:#04x}: {e:#}", self.card.mask));
+        (rows, blit_ms, ran.elapsed().as_secs_f64() * 1e3)
+    }
+}
+
+/// `--ctx-init serial`: contexts are created, loaded and bound one at a time.
+static INIT: Mutex<()> = Mutex::new(());
+
+fn work(
+    mut ctx: Box<dyn Context>,
+    jobs: &Mutex<Receiver<Job>>,
+    shared: &Mutex<Shared>,
+    slot: usize,
+) {
+    loop {
+        let job = match jobs.lock() {
+            Ok(rx) => rx.recv(),
+            Err(_) => return,
+        };
+        let Ok(job) = job else { return };
+        let first = lock(shared).stats[slot].passes == 0;
+        let step = |at: &str| lock(shared).step(slot, &format!("job {}: {at}", job.index), first);
+        let (rows, blit_ms, run_ms) = ctx.pass(&job, &step);
+        {
+            let mut s = lock(shared);
+            s.stats[slot].passes += 1;
+            s.stats[slot].blit_ms += blit_ms;
+            s.stats[slot].run_ms += run_ms;
+            s.step(slot, "idle", first);
         }
-        let rows = rows.map_err(|e| anyhow!("mask {:#04x}: {e:#}", card.mask));
         let _ = job.reply.send(Done {
             index: job.index,
             rows,
@@ -178,39 +277,84 @@ fn work(
 }
 
 impl Pool {
-    /// One context per mask, each opened, bound and run on its own thread.
-    /// Fails with every context's error if any fails.
-    pub fn open(name: &str, hw: &Hw, model: &Path, masks: &[u32]) -> Result<Self> {
+    /// One card context per mask, each opened, bound and run on its own
+    /// thread.
+    pub fn open(name: &str, hw: &Hw, model: &Path, masks: &[u32], echo: bool) -> Result<Self> {
+        let (hw, model) = (hw.clone(), model.to_path_buf());
+        let watchdog = hw.watchdog;
+        let opener: Opener = Arc::new(move |_, mask, step: &dyn Fn(&str)| {
+            let _serial = hw
+                .serial_init
+                .then(|| INIT.lock().unwrap_or_else(|e| e.into_inner()));
+            let heap = DmaHeap::open(&hw.heap)?;
+            let mut card = Card::open(hw.lib, &model, mask, step)?;
+            let (bound, failed) = card.bind(&hw.rga, &heap, hw.input, step)?;
+            for f in failed {
+                step(&format!("input binding {f}"));
+            }
+            Ok(Box::new(CardContext {
+                card,
+                rga: hw.rga,
+                mode: bound.name(),
+                padded: None,
+            }) as Box<dyn Context>)
+        });
+        Self::spawn(name, masks, watchdog, echo, opener)
+    }
+
+    /// Threads that open their contexts through `open`; returns once every
+    /// one has answered, or fails with every failure, or with where each
+    /// stands when nothing has moved for `watchdog`.
+    pub fn spawn(
+        name: &str,
+        masks: &[u32],
+        watchdog: Duration,
+        echo: bool,
+        open: Opener,
+    ) -> Result<Self> {
         let (tx, rx) = channel::<Job>();
         let rx = Arc::new(Mutex::new(rx));
-        let stats = Arc::new(Mutex::new(vec![Stats::default(); masks.len()]));
+        let stats = masks
+            .iter()
+            .map(|&mask| Stats {
+                mask,
+                ..Stats::default()
+            })
+            .collect();
+        let shared = Arc::new(Mutex::new(Shared {
+            name: name.into(),
+            stats,
+            moved: Instant::now(),
+            echo,
+        }));
         let (ready_tx, ready_rx) = channel::<Result<u32>>();
         let workers = masks
             .iter()
             .enumerate()
             .map(|(slot, &mask)| {
-                let (rx, stats, ready) = (Arc::clone(&rx), Arc::clone(&stats), ready_tx.clone());
-                let (model, name, hw) = (model.to_path_buf(), name.to_owned(), hw.clone());
+                let (rx, shared, ready, open) = (
+                    Arc::clone(&rx),
+                    Arc::clone(&shared),
+                    ready_tx.clone(),
+                    Arc::clone(&open),
+                );
                 std::thread::spawn(move || {
-                    let opened = (|| -> Result<Card> {
-                        let heap = DmaHeap::open(&hw.heap)?;
-                        let mut card = Card::open(hw.lib, &model, mask)?;
-                        let (bound, failed) = card.bind(&hw.rga, &heap, hw.input)?;
-                        for f in failed {
-                            eprintln!("{name} context {mask:#04x}: input binding {f}");
-                        }
-                        if let Ok(mut s) = stats.lock() {
-                            s[slot].mask = mask;
-                            s[slot].mode = bound.name().into();
-                        }
-                        Ok(card)
-                    })();
-                    match opened {
-                        Ok(card) => {
-                            let _ = ready.send(Ok(card.side));
-                            work(card, hw.rga, &rx, &stats, slot);
+                    let step = |at: &str| lock(&shared).step(slot, at, true);
+                    match open(slot, mask, &step) {
+                        Ok(ctx) => {
+                            {
+                                let mut s = lock(&shared);
+                                s.stats[slot].mode = ctx.mode();
+                                s.step(slot, &format!("open, input {}", ctx.mode()), true);
+                            }
+                            // The opener counts answers; this sender is not
+                            // kept for the thread's life.
+                            let _ = ready.send(Ok(ctx.side()));
+                            drop(ready);
+                            work(ctx, &rx, &shared, slot);
                         }
                         Err(e) => {
+                            lock(&shared).step(slot, "failed to open", true);
                             let _ = ready.send(Err(anyhow!("mask {mask:#04x}: {e:#}")));
                         }
                     }
@@ -223,13 +367,20 @@ impl Pool {
             side: 0,
             tx: Some(tx),
             workers,
-            stats,
+            shared,
+            watchdog,
+            hung: AtomicBool::new(false),
         };
         let (mut sides, mut errors) = (Vec::new(), Vec::new());
-        for r in ready_rx {
-            match r {
-                Ok(side) => sides.push(side),
-                Err(e) => errors.push(format!("{e:#}")),
+        while sides.len() + errors.len() < masks.len() {
+            match ready_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(Ok(side)) => sides.push(side),
+                Ok(Err(e)) => errors.push(format!("{e:#}")),
+                Err(RecvTimeoutError::Timeout) => pool.check()?,
+                Err(RecvTimeoutError::Disconnected) => {
+                    errors.push("a context thread ended without answering".into());
+                    break;
+                }
             }
         }
         if !errors.is_empty() {
@@ -243,6 +394,22 @@ impl Pool {
         Ok(pool)
     }
 
+    /// The watchdog: an error naming each context's step once nothing has
+    /// moved for its time, after which the pool's threads are abandoned.
+    fn check(&self) -> Result<()> {
+        let s = lock(&self.shared);
+        if s.moved.elapsed() < self.watchdog {
+            return Ok(());
+        }
+        self.hung.store(true, Relaxed);
+        bail!(
+            "watchdog: {} made no progress for {:?}: {}",
+            self.name,
+            self.watchdog,
+            s.where_()
+        )
+    }
+
     pub fn submit(&self, job: Job) -> Result<()> {
         let tx = self
             .tx
@@ -253,12 +420,12 @@ impl Pool {
     }
 
     pub fn report(&self) -> Value {
-        let s = self.stats.lock().map(|s| s.clone()).unwrap_or_default();
+        let s = lock(&self.shared).stats.clone();
         let per = |total: f64, n: u64| round_to(total / n.max(1) as f64, 2);
         json!({
             "side": self.side,
             "contexts": s.iter().map(|c| format!("{:#04x}", c.mask)).collect::<Vec<_>>(),
-            "input_mode": s.iter().map(|c| c.mode.clone()).collect::<Vec<_>>(),
+            "input_mode": s.iter().map(|c| c.mode).collect::<Vec<_>>(),
             "passes": s.iter().map(|c| c.passes).collect::<Vec<_>>(),
             "blit_ms_per_pass": s.iter().map(|c| per(c.blit_ms, c.passes)).collect::<Vec<_>>(),
             "run_ms_per_pass": s.iter().map(|c| per(c.run_ms, c.passes)).collect::<Vec<_>>(),
@@ -266,11 +433,34 @@ impl Pool {
     }
 }
 
+/// `n` answers from `done`, every one, before any error is raised (until
+/// then the contexts may still read the caller's frame) — or the watchdog of
+/// a pool in `pools` that stopped moving.
+pub fn collect(done: &Receiver<Done>, n: usize, pools: &[&Pool]) -> Result<Vec<Done>> {
+    let mut got = Vec::with_capacity(n);
+    while got.len() < n {
+        match done.recv_timeout(Duration::from_millis(250)) {
+            Ok(d) => got.push(d),
+            Err(RecvTimeoutError::Timeout) => {
+                for p in pools {
+                    p.check()?;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => bail!("{} of {n} passes answered", got.len()),
+        }
+    }
+    Ok(got)
+}
+
 impl Drop for Pool {
     fn drop(&mut self) {
         self.tx = None;
+        let hung = self.hung.load(Relaxed);
         for w in self.workers.drain(..) {
-            let _ = w.join();
+            // A hung thread would block the join for ever; it is left behind.
+            if !hung {
+                let _ = w.join();
+            }
         }
     }
 }
@@ -278,6 +468,94 @@ impl Drop for Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A context that answers each job with its index after a few ms, or
+    /// whose opening blocks for ever (`hang`).
+    struct Fake;
+
+    impl Context for Fake {
+        fn side(&self) -> u32 {
+            320
+        }
+
+        fn mode(&self) -> &'static str {
+            "fake"
+        }
+
+        fn pass(&mut self, job: &Job, step: &dyn Fn(&str)) -> (Result<Vec<Row>>, f64, f64) {
+            step("run…");
+            std::thread::sleep(Duration::from_millis(3));
+            (
+                Ok(vec![[1.0, 0.0, job.index as f32, 0.0, 1.0, 1.0]]),
+                0.0,
+                3.0,
+            )
+        }
+    }
+
+    fn picture() -> Picture {
+        Picture {
+            fd: -1,
+            width: 1920,
+            height: 1080,
+            hor_stride: 1984,
+            ver_stride: 1088,
+            full_range: false,
+        }
+    }
+
+    fn crop() -> Crop {
+        region_crop([0.0, 0.0, 320.0, 320.0], 1920.0, 1080.0, 320).0
+    }
+
+    /// The board hang: every context opened, then `Pool::open` waited on
+    /// senders the workers kept. Eight fake contexts, 128 jobs, answered.
+    #[test]
+    fn eight_contexts_open_and_answer_every_job() {
+        let masks: Vec<u32> = (0..8).map(|i| 1 << i).collect();
+        let open: Opener = Arc::new(|_, _, step: &dyn Fn(&str)| {
+            step("init…");
+            Ok(Box::new(Fake) as Box<dyn Context>)
+        });
+        let pool = Pool::spawn("fake", &masks, Duration::from_secs(5), false, open).expect("opens");
+        let (reply, done) = channel();
+        for index in 0..128 {
+            pool.submit(Job {
+                index,
+                picture: picture(),
+                crop: crop(),
+                reply: reply.clone(),
+            })
+            .expect("submits");
+        }
+        drop(reply);
+        let got = collect(&done, 128, &[&pool]).expect("every job answers");
+        let mut seen: Vec<usize> = got.iter().map(|d| d.index).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..128).collect::<Vec<_>>());
+        assert_eq!(pool.report()["passes"].as_array().map(|p| p.len()), Some(8));
+    }
+
+    #[test]
+    fn a_context_that_never_opens_trips_the_watchdog_naming_its_step() {
+        let open: Opener = Arc::new(|slot, _, step: &dyn Fn(&str)| {
+            if slot == 1 {
+                step("rknn3_model_init…");
+                std::thread::park();
+            }
+            Ok(Box::new(Fake) as Box<dyn Context>)
+        });
+        let started = Instant::now();
+        let err = Pool::spawn("fake", &[1, 2], Duration::from_millis(500), false, open)
+            .err()
+            .expect("the watchdog fires")
+            .to_string();
+        assert!(started.elapsed() < Duration::from_secs(3), "{err}");
+        assert!(
+            err.contains("ctx 1 (0x02) at \"rknn3_model_init…\""),
+            "{err}"
+        );
+    }
 
     #[test]
     fn an_inside_region_blits_whole_from_an_even_corner() {

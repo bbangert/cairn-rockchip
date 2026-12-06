@@ -48,6 +48,7 @@ const USAGE: &str = "usage: region-probe ANNEXB.h264 --model REGION.rknn [--full
   [--mode frigate|hybrid|fullframe] [--startup full|tiles|none] [--cap 12] [--fps 5] [--src-fps 30]
   [--pace max|realtime] [--max-frames N] [--labels person,car,cat,dog] [--min-score 0.5]
   [--contexts 8 | --masks 0x01,0x02,...] [--full-masks 0x40,0x80] [--input-mem auto|mem-fd|from-fd|copy]
+  [--ctx-init serial|parallel] [--rga-lock on|off] [--watchdog 20]
   [--rknn3-lib PATH] [--heap /dev/dma_heap/system] [--cold-motion] [--out FRAMES.jsonl] [--quiet]
 or: region-probe ANNEXB.h264 --selftest --model REGION.rknn [--full-model FULL.rknn] [--frames 60] [--passes 16] ...
 Each .rknn needs its .weight beside it.";
@@ -68,6 +69,9 @@ pub struct Opts {
     pub input_mem: InputMode,
     pub rknn3_lib: Option<OsString>,
     pub heap: PathBuf,
+    pub serial_init: bool,
+    pub rga_lock: bool,
+    pub watchdog: std::time::Duration,
     pub out: Option<PathBuf>,
     pub quiet: bool,
     pub selftest: bool,
@@ -116,6 +120,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         input_mem: InputMode::Auto,
         rknn3_lib: None,
         heap: board::dma::SYSTEM_HEAP.into(),
+        serial_init: true,
+        rga_lock: true,
+        watchdog: std::time::Duration::from_secs(20),
         out: None,
         quiet: false,
         selftest: false,
@@ -183,6 +190,21 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--rknn3-lib" => o.rknn3_lib = Some(value()?.into()),
             "--heap" => o.heap = value()?.into(),
+            "--ctx-init" => {
+                o.serial_init = match value()?.as_str() {
+                    "serial" => true,
+                    "parallel" => false,
+                    v => return Err(format!("--ctx-init {v:?}")),
+                }
+            }
+            "--rga-lock" => {
+                o.rga_lock = match value()?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    v => return Err(format!("--rga-lock {v:?}")),
+                }
+            }
+            "--watchdog" => o.watchdog = std::time::Duration::from_secs_f64(num(value()?)?),
             "--out" => o.out = Some(value()?.into()),
             "--cold-motion" => o.config.warm_motion = false,
             "--quiet" => o.quiet = true,
@@ -208,12 +230,15 @@ fn parse(args: &[String]) -> Result<Opts, String> {
 fn hw(o: &Opts) -> anyhow::Result<card::Hw> {
     let lib = rknn3::load(o.rknn3_lib.as_deref())?;
     let rga = rga::Rga::open()?;
+    rga::set_lock(o.rga_lock);
     eprintln!("librga: {}", rga.version());
     Ok(card::Hw {
         lib,
         rga,
         heap: o.heap.clone(),
         input: o.input_mem,
+        serial_init: o.serial_init,
+        watchdog: o.watchdog,
     })
 }
 
