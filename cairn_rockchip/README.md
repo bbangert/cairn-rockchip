@@ -50,9 +50,11 @@ seven
 ## Prerequisites
 
 - An RK3566 vagus board. Only the Home Assistant Green has run this.
-- Network on the first start, for the runtime library and the profile's
-  models: the YOLOv9 models and their CPU twins come to about 173 MB,
-  plus YOLOX-s's 10 MB model. Nothing is uploaded by hand.
+- Network on the first start. The store fetches the runtime library and
+  every model both shipped profiles name, whichever one a group uses:
+  about 197 MB in all (the YOLOv9 models and their CPU twins 173 MB,
+  YOLOX-s 10 MB, YOLOX-tiny 6 MB, the library 8 MB). Nothing is uploaded
+  by hand.
 
 ## Install
 
@@ -65,7 +67,10 @@ seven
    plugin group (with `allow_experimental: true`) to detect on the NPU: its
    models download at first start into `/data/artifacts`, and until its
    `.rknn` models are in place, the config is refused with an error naming
-   what is missing.
+   what is missing. A YOLOv9 rung's CPU twin arrives after the engine has
+   started on that first boot, so the status reads "no CPU baseline to
+   judge it against" until the add-on is restarted once more
+   ([`docs/evidence/rk3566-yolov9-20261205.md`](https://github.com/bbangert/cairn-rockchip/blob/main/docs/evidence/rk3566-yolov9-20261205.md)).
    See core's [profile-authoring guide](https://github.com/bbangert/cairn-nvr/blob/main/docs/profile-authoring.md). All state lives in `/data`.
 3. The UI is on the host directly at port 4000 (`host_network`).
 
