@@ -255,3 +255,187 @@ fn every_fiftieth_frame_is_a_recheck() {
         .collect();
     assert_eq!(rechecks, vec![50, 101]);
 }
+
+/// Cars parked and stationary in the tracker, as the evidence run had them.
+fn parked(cars: &[(Bx, f64)]) -> Pipeline {
+    let mut pl = pipeline(Mode::Frigate, Startup::None, 12);
+    for k in 0..60 {
+        let dets: Vec<Det> = cars
+            .iter()
+            .map(|&(bx, score)| Det {
+                label: 2,
+                score,
+                bx,
+                area: (bx[2] - bx[0]) * (bx[3] - bx[1]),
+                region: None,
+                source: Source::Det,
+            })
+            .collect();
+        pl.tracker.update(&dets, k);
+    }
+    pl.k = 60;
+    assert!(pl.tracker.tracked().all(|t| t.motionless >= 50));
+    pl
+}
+
+/// A logged frame's regions and the box its object region's pass found.
+type LoggedFrame = (Vec<(Bx, Kind)>, Option<(Bx, f32)>);
+
+/// One logged frame: the object region's pass sees `det`, the motion ones
+/// nothing; the stationary objects are seeded.
+fn logged_frame(pl: &mut Pipeline, regions: &[(Bx, Kind)], det: Option<(Bx, f32)>) -> Value {
+    let seeds: Vec<Track> = pl.tracker.tracked().cloned().collect();
+    let plan = Plan {
+        regions: regions.to_vec(),
+        seeds,
+        ..Plan::default()
+    };
+    let rows = regions
+        .iter()
+        .map(|&(r, kind)| {
+            let m = Mapping::region(r, 320);
+            let rows = match det {
+                Some((b, score)) if kind == Kind::Object => {
+                    let p = |v: f64, o: f64| ((v - o) * m.scale) as f32;
+                    vec![[
+                        score,
+                        2.0,
+                        p(b[0], r[0]),
+                        p(b[1], r[1]),
+                        p(b[2], r[0]),
+                        p(b[3], r[1]),
+                    ]]
+                }
+                _ => Vec::new(),
+            };
+            (rows, m)
+        })
+        .collect();
+    pl.finish(plan, None, rows, 0.0)
+}
+
+fn dets_of(rec: &Value) -> Vec<String> {
+    rec["detections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|d| d[6].as_str().unwrap_or("").to_string())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// cam2-v9c.jsonl frames 347-352 (t = 69.4-70.4): the parked minivan and the
+/// half-hidden white car are seeded; an object region over the van's right
+/// half finds a partial box of the van. Seeded with its own area (as
+/// Frigate seeds it) the van is the larger box and the partial one, 90 %
+/// inside it, is consolidated away; seeded with area 0 it became track 15.
+#[test]
+fn a_partial_box_of_a_seeded_van_is_consolidated_into_it() {
+    let van = [582.0, 78.0, 942.0, 225.0];
+    let white = [631.0, 22.0, 718.0, 86.0];
+    let mut pl = parked(&[(van, 0.8638), (white, 0.6377)]);
+    let m = |b: [f64; 4]| (b, Kind::Motion);
+    let o = |b: [f64; 4]| (b, Kind::Object);
+    let frames: [LoggedFrame; 6] = [
+        (
+            vec![
+                m([1314.0, 1.0, 1634.0, 321.0]),
+                o([893.0, 0.0, 1213.0, 320.0]),
+            ],
+            Some(([892.0, 107.0, 965.0, 192.0], 0.6528)),
+        ),
+        (
+            vec![
+                o([768.0, 0.0, 1088.0, 320.0]),
+                m([1323.0, 0.0, 1647.0, 324.0]),
+            ],
+            Some(([768.0, 84.0, 962.0, 210.0], 0.8828)),
+        ),
+        (
+            vec![
+                o([705.0, 0.0, 1025.0, 320.0]),
+                m([1323.0, 0.0, 1647.0, 324.0]),
+            ],
+            Some(([704.0, 84.0, 963.0, 219.0], 0.8828)),
+        ),
+        (
+            vec![
+                o([659.0, 0.0, 1007.0, 348.0]),
+                m([1330.0, 7.0, 1650.0, 327.0]),
+            ],
+            None,
+        ),
+        (
+            vec![
+                o([627.0, 0.0, 975.0, 348.0]),
+                m([1318.0, 0.0, 1662.0, 344.0]),
+            ],
+            None,
+        ),
+        (
+            vec![
+                o([596.0, 0.0, 944.0, 348.0]),
+                m([1298.0, 0.0, 1618.0, 320.0]),
+            ],
+            None,
+        ),
+    ];
+    for (k, (regions, det)) in frames.into_iter().enumerate() {
+        let rec = logged_frame(&mut pl, &regions, det);
+        let dets = dets_of(&rec);
+        if k == 0 {
+            // 69.4: only 69 % of this box lies in the van; it stays.
+            assert_eq!(dets, ["det", "seed"], "{rec}");
+        } else {
+            assert_eq!(dets, ["seed"], "frame {k}: {rec}");
+        }
+        let ids: Vec<u64> = pl.tracker.tracked().map(|t| t.id).collect();
+        assert_eq!(ids.len(), 2, "frame {k}: {rec}");
+    }
+}
+
+/// cam2-v9c.jsonl frames 383-386 (t = 76.6-77.2): the same with the van
+/// alone, where the run made track 20.
+#[test]
+fn the_van_takes_its_partial_boxes_at_77_s() {
+    let van = [585.0, 75.0, 962.0, 225.0];
+    let mut pl = parked(&[(van, 0.8486)]);
+    let m = |b: [f64; 4]| (b, Kind::Motion);
+    let o = |b: [f64; 4]| (b, Kind::Object);
+    let frames: [LoggedFrame; 4] = [
+        (
+            vec![
+                m([1449.0, 142.0, 1769.0, 462.0]),
+                o([893.0, 0.0, 1213.0, 320.0]),
+            ],
+            Some(([892.0, 111.0, 967.0, 193.0], 0.6792)),
+        ),
+        (
+            vec![
+                o([769.0, 0.0, 1089.0, 320.0]),
+                m([1443.0, 142.0, 1763.0, 462.0]),
+            ],
+            Some(([768.0, 86.0, 964.0, 210.0], 0.8604)),
+        ),
+        (
+            vec![
+                o([706.0, 0.0, 1026.0, 320.0]),
+                m([1449.0, 142.0, 1769.0, 462.0]),
+            ],
+            Some(([706.0, 86.0, 964.0, 217.0], 0.8369)),
+        ),
+        (
+            vec![
+                o([661.0, 0.0, 1009.0, 348.0]),
+                m([1449.0, 142.0, 1769.0, 462.0]),
+            ],
+            None,
+        ),
+    ];
+    for (k, (regions, det)) in frames.into_iter().enumerate() {
+        let rec = logged_frame(&mut pl, &regions, det);
+        assert_eq!(dets_of(&rec), ["seed"], "frame {k}: {rec}");
+        assert_eq!(pl.tracker.tracked().count(), 1, "frame {k}: {rec}");
+    }
+}

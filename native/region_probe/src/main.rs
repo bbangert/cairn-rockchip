@@ -51,6 +51,7 @@ const USAGE: &str = "usage: region-probe ANNEXB.h264|-|FIFO --model REGION.rknn 
   [--model-kind auto|yolo-pp|rfdetr] [--duration SECS] [--stall-secs 10] [--tee COPY.h264] [--status-secs 30]
   [--mode frigate|hybrid|fullframe] [--startup full|tiles|none] [--cap 12] [--fps 5] [--src-fps 30]
   [--pace max|realtime] [--max-frames N] [--labels person,car,cat,dog] [--min-score 0.5]
+  [--threshold 0.7]
   [--contexts 8 | --masks 0x01,0x02,...] [--full-masks 0x40,0x80] [--input-mem auto|mem-fd|from-fd|copy]
   [--ctx-init serial|parallel] [--rga-lock on|off] [--watchdog 20]
   [--rknn3-lib PATH] [--heap /dev/dma_heap/system] [--cold-motion] [--out FRAMES.jsonl] [--quiet]
@@ -189,6 +190,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     v => return Err(format!("--pace {v:?}")),
                 }
             }
+            "--threshold" => o.config.threshold = num(value()?)?,
             "--max-frames" => o.max_frames = num(value()?)? as usize,
             "--labels" => o.config.labels = labels(value()?)?,
             "--min-score" => {

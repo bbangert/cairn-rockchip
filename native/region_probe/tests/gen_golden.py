@@ -5,9 +5,11 @@
 motion.json   the synthetic luma sequence of `src/golden_tests.rs` (integer formula, regenerated there) through
               `MotionDetector`, warm and cold: boxes and `calibrating` per frame; and random binary images through
               `findContours(RETR_EXTERNAL)`: bounding rects and areas in OpenCV's order.
-replay-*.json the pipeline on VIDEO at 5 fps: the prototype's motion boxes on the decoded frames, and a scripted
-              detector that reports BOARD_JSONL's detections of that frame as the crop sees them (fp16 rows, score
-              order). Per frame: the motion input, the rows each pass got, and the record the pipeline wrote.
+replay-*.json the pipeline on VIDEO at 5 fps with `regionpipe.norfair_tracker` (Frigate's tracker on the norfair
+              library, so norfair must be importable): the prototype's motion boxes on the decoded frames, and a
+              scripted detector that reports BOARD_JSONL's detections of that frame as the crop sees them (fp16
+              rows, score order). Per frame: the motion input, the rows each pass got, and the record the pipeline
+              wrote.
 """
 import json
 import os
@@ -132,7 +134,8 @@ def replay(rp, video, board, mode, startup, cap, warm, limit):
             return Done()
 
     rb, fb = Oracle(320, False), Oracle(640, True)
-    pl = Pipeline((1080, 1920), rb, fb, mode, startup, cap, (0, 2, 15, 16), 0.5, warm_motion=warm)
+    pl = Pipeline((1080, 1920), rb, fb, mode, startup, cap, (0, 2, 15, 16), 0.5, warm_motion=warm,
+                  tracker="norfair")
     plan = pl._plan
 
     def keep(*a):

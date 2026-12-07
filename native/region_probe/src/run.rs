@@ -135,9 +135,10 @@ enum End {
     Stall,
 }
 
-/// Per label: distinct track ids, and present object-frames moving and
-/// stationary.
-type Labels = BTreeMap<&'static str, (BTreeSet<u64>, u64, u64)>;
+/// Per label: distinct ids of tracks that became true positives, their
+/// present object-frames moving and stationary (from the frame they became
+/// one), and the ids of every present track.
+type Labels = BTreeMap<&'static str, (BTreeSet<u64>, u64, u64, BTreeSet<u64>)>;
 
 struct State<'a> {
     opts: &'a Opts,
@@ -337,6 +338,10 @@ impl State<'_> {
         for o in tracked.iter().filter(|o| o["present"] == true) {
             let label = crate::coco::name(o["class_id"].as_i64().unwrap_or(-1) as i32);
             let e = self.labels.entry(label).or_default();
+            e.3.extend(o["id"].as_u64());
+            if o["false_positive"] == true {
+                continue;
+            }
             e.0.extend(o["id"].as_u64());
             if o["stationary"] == true {
                 e.2 += 1;
@@ -459,8 +464,9 @@ fn summary(s: &State, wall: f64, cpu: (f64, f64), dec: &MppDecoder, end: End) ->
     let labels: Map<String, Value> = s
         .labels
         .iter()
-        .map(|(l, (ids, moving, still))| {
-            ((*l).into(), json!({"distinct_tracked": ids.len(), "object_frames_moving": moving, "object_frames_stationary": still}))
+        .map(|(l, (ids, moving, still, all))| {
+            ((*l).into(), json!({"distinct_tracked": ids.len(), "object_frames_moving": moving, "object_frames_stationary": still,
+                                 "false_positive_tracks": all.difference(ids).count()}))
         })
         .collect();
     let contexts = s.region.len() + s.full.map_or(0, Pool::len);

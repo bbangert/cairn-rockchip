@@ -32,6 +32,9 @@ pub struct Config {
     pub cap: usize,
     pub labels: Vec<i32>,
     pub min_score: f32,
+    /// Frigate's `objects.filters.<label>.threshold`: the median score that
+    /// makes a tracked object a true positive.
+    pub threshold: f64,
     /// The region model's square input side.
     pub region_size: usize,
     /// The full-frame pass's: the full model's, or the region model's.
@@ -47,6 +50,7 @@ impl Config {
             cap,
             labels: vec![0, 2, 15, 16],
             min_score: 0.5,
+            threshold: 0.7,
             region_size: 320,
             full_size: 320,
             warm_motion: true,
@@ -103,11 +107,13 @@ impl Pipeline {
     pub fn new(frame: (usize, usize), cfg: Config) -> Self {
         let shape = (frame.0 as f64, frame.1 as f64);
         let m = cfg.region_size;
+        let mut tracker = Tracker::new(shape, 2, 25, 50);
+        tracker.threshold = cfg.threshold;
         Self {
             shape,
             motion: MotionDetector::new(frame, cfg.warm_motion),
             selector: RegionSelector::new(shape, m, 50, 50),
-            tracker: Tracker::new(shape, 2, 25, 50),
+            tracker,
             max_useful_side: m as f64 * shape.0.max(shape.1) / cfg.full_size as f64,
             k: 0,
             cfg,
@@ -197,7 +203,7 @@ impl Pipeline {
                 label: t.label,
                 score: t.score,
                 bx: t.bx.map(f64::trunc),
-                area: 0.0,
+                area: t.area,
                 region: t.region,
                 source: Source::Seed,
             })
