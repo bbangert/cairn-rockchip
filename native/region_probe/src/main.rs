@@ -31,6 +31,7 @@ mod geometry;
 mod golden_tests;
 mod heads;
 mod motion;
+mod multi;
 mod pipeline;
 mod regions;
 mod rga;
@@ -59,6 +60,9 @@ const USAGE: &str = "usage: region-probe ANNEXB.h264|-|FIFO --model REGION.rknn 
   rknn2: [--contexts 4] [--full-contexts 2] [--rknn-lib PATH]
   [--input-mem auto|mem-fd|from-fd|copy] [--ctx-init serial|parallel] [--rga-lock on|off] [--watchdog 20]
   [--heap /dev/dma_heap/system] [--cold-motion] [--out FRAMES.jsonl] [--quiet]
+or, several cameras in one process sharing the pools (files only):
+  region-probe --cam CLIP[:SKIP_SECS[:SRC_FPS]] [--cam ...] --model REGION.rknn ... --out DIR
+  [--phase spread|same] [--startup-stagger SECS]
 or: region-probe ANNEXB.h264 --selftest --model REGION.rknn [--full-model FULL.rknn] [--frames 60] [--passes 16] ...
 rknn3: each .rknn needs its .weight beside it. rknn2: librknnrt .rknn files with the nine-output int8 YOLO head.
 `-` or a FIFO is a live stream: paced by arrival, not --src-fps.";
@@ -72,9 +76,16 @@ pub enum Backend {
     Rknn2,
 }
 
+#[derive(Clone)]
 pub struct Opts {
     pub backend: Backend,
     pub input: PathBuf,
+    /// `--cam`: several cameras in this process; empty for the one input.
+    pub cams: Vec<CamSpec>,
+    /// `--phase spread`: camera i's samples offset i/N of the interval.
+    pub phase_spread: bool,
+    /// `--startup-stagger`: camera i starts i times this later, seconds.
+    pub stagger: f64,
     pub model: PathBuf,
     pub full_model: Option<PathBuf>,
     pub config: Config,
@@ -143,10 +154,56 @@ fn labels(v: &str) -> Result<Vec<i32>, String> {
         .collect()
 }
 
+/// A `--cam`: its clip, where in it the camera starts, and the clip's own
+/// rate when it is not `--src-fps`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CamSpec {
+    pub clip: PathBuf,
+    pub skip: f64,
+    pub src_fps: Option<f64>,
+}
+
+/// `--cam CLIP[:SKIP_SECS[:SRC_FPS]]`: trailing `:number`s are the skip
+/// and the rate; anything else is part of the path.
+fn cam(v: &str) -> Result<CamSpec, String> {
+    let bad =
+        || format!("--cam {v:?}: a clip file, then :SKIP_SECS (0 or more) and :SRC_FPS if any");
+    let num = |s: &str| s.parse::<f64>().ok().filter(|n| n.is_finite());
+    let mut spec = CamSpec {
+        clip: v.into(),
+        skip: 0.0,
+        src_fps: None,
+    };
+    if let Some((rest, last)) = v.rsplit_once(':').filter(|(p, _)| !p.is_empty()) {
+        if let Some(n) = num(last) {
+            match rest.rsplit_once(':').filter(|(p, _)| !p.is_empty()) {
+                Some((path, skip)) if num(skip).is_some() => {
+                    spec = CamSpec {
+                        clip: path.into(),
+                        skip: num(skip).unwrap_or(0.0),
+                        src_fps: Some(n),
+                    };
+                }
+                _ => {
+                    spec.clip = rest.into();
+                    spec.skip = n;
+                }
+            }
+        }
+    }
+    if spec.skip < 0.0 || spec.src_fps.is_some_and(|f| f <= 0.0) || spec.clip.as_os_str() == "-" {
+        return Err(bad());
+    }
+    Ok(spec)
+}
+
 fn parse(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
         backend: Backend::Rknn3,
         input: PathBuf::new(),
+        cams: Vec::new(),
+        phase_spread: true,
+        stagger: 0.0,
         model: PathBuf::new(),
         full_model: None,
         config: Config::new(Mode::Frigate, Startup::Full, 12),
@@ -181,6 +238,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     };
     let (mut contexts, mut full_contexts) = (None::<usize>, None::<usize>);
     let (mut explicit_masks, mut explicit_full_masks, mut explicit_kind) = (false, false, false);
+    let (mut explicit_skip, mut multi_only) = (false, false);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -241,7 +299,26 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     v => return Err(format!("--backend {v:?} (rknn3 or rknn2)")),
                 }
             }
-            "--skip-secs" => o.skip_secs = num(value()?)?,
+            "--skip-secs" => {
+                o.skip_secs = num(value()?)?;
+                explicit_skip = true;
+            }
+            "--cam" => o.cams.push(cam(value()?)?),
+            "--phase" => {
+                o.phase_spread = match value()?.as_str() {
+                    "spread" => true,
+                    "same" => false,
+                    v => return Err(format!("--phase {v:?} (spread or same)")),
+                };
+                multi_only = true;
+            }
+            "--startup-stagger" => {
+                o.stagger = num(value()?)?;
+                if !(o.stagger >= 0.0 && o.stagger.is_finite()) {
+                    return Err("--startup-stagger is 0 or more seconds".into());
+                }
+                multi_only = true;
+            }
             "--full-contexts" => full_contexts = Some(num(value()?)? as usize),
             "--rknn-lib" => o.rknn_lib = Some(value()?.into()),
             "--duration" => o.duration = Some(num(value()?)?),
@@ -289,10 +366,37 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             extra => return Err(format!("unexpected argument {extra:?}")),
         }
     }
+    if !o.cams.is_empty() {
+        if !o.input.as_os_str().is_empty() || explicit_skip || o.tee.is_some() || o.selftest {
+            return Err(
+                "--cam replaces the input: no ANNEXB argument, --skip-secs (give CLIP:SKIP), --tee or --selftest"
+                    .into(),
+            );
+        }
+        if o.out.is_none() {
+            return Err("--cam needs --out DIR".into());
+        }
+        {
+            use std::os::unix::fs::FileTypeExt as _;
+            if let Some(p) = o
+                .cams
+                .iter()
+                .map(|c| &c.clip)
+                .find(|p| std::fs::metadata(p).is_ok_and(|m| m.file_type().is_fifo()))
+            {
+                return Err(format!("--cam {}: a file, not a live stream", p.display()));
+            }
+        }
+        // The first camera's clip stands for the run where one is needed.
+        o.input = o.cams[0].clip.clone();
+    } else if multi_only {
+        return Err("--phase and --startup-stagger are for --cam runs".into());
+    }
     {
         use std::os::unix::fs::FileTypeExt as _;
-        o.live = o.input.as_os_str() == "-"
-            || std::fs::metadata(&o.input).is_ok_and(|m| m.file_type().is_fifo());
+        o.live = o.cams.is_empty()
+            && (o.input.as_os_str() == "-"
+                || std::fs::metadata(&o.input).is_ok_and(|m| m.file_type().is_fifo()));
     }
     match o.backend {
         // As before: `--masks` wins over `--contexts` in either order.
@@ -367,6 +471,8 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         })
+    } else if !opts.cams.is_empty() {
+        multi::run(&opts).map(|()| ExitCode::SUCCESS)
     } else {
         run::run(&opts).map(|()| ExitCode::SUCCESS)
     };
@@ -431,5 +537,45 @@ mod tests {
         assert!(opts("in.h264 --model r.rknn --backend rknn4").is_err());
         assert!(opts("in.h264 --model r.rknn --skip-secs -1").is_err());
         assert!(opts("- --model r.rknn --skip-secs 5").is_err());
+    }
+
+    #[test]
+    fn cams_take_a_skip_each_and_replace_the_input() {
+        let o = opts(
+            "--backend rknn2 --model r.rknn --cam a.h264 --cam /b/c:d.h264:30 --cam e.h264:4.5:25 \
+             --out runs/x --phase same --startup-stagger 2",
+        )
+        .unwrap();
+        let c = |clip: &str, skip, src_fps| CamSpec {
+            clip: clip.into(),
+            skip,
+            src_fps,
+        };
+        assert_eq!(
+            o.cams,
+            [
+                c("a.h264", 0.0, None),
+                c("/b/c:d.h264", 30.0, None),
+                c("e.h264", 4.5, Some(25.0))
+            ]
+        );
+        assert_eq!((o.phase_spread, o.stagger, o.live), (false, 2.0, false));
+        assert!(
+            opts("--model r.rknn --cam a.h264 --out d")
+                .unwrap()
+                .phase_spread
+        );
+        for bad in [
+            "--model r.rknn --cam a.h264",
+            "in.h264 --model r.rknn --cam a.h264 --out d",
+            "--model r.rknn --cam a.h264 --out d --skip-secs 3",
+            "--model r.rknn --cam a.h264:-3 --out d",
+            "--model r.rknn --cam - --out d",
+            "--model r.rknn --cam a.h264:3:0 --out d",
+            "in.h264 --model r.rknn --phase same",
+            "--model r.rknn --cam a.h264 --out d --phase odd",
+        ] {
+            assert!(opts(bad).is_err(), "{bad}");
+        }
     }
 }

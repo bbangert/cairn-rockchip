@@ -46,14 +46,33 @@ const STAGES: [&str; 7] = [
     "track",
 ];
 
-/// User and system CPU seconds of the whole process, all threads.
-pub fn cpu_seconds() -> (f64, f64) {
+fn rusage(who: libc::c_int) -> libc::rusage {
     // SAFETY: plain data, filled by the call.
     let mut u: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: a live out-struct.
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+    unsafe { libc::getrusage(who, &mut u) };
+    u
+}
+
+fn user_system(u: &libc::rusage) -> (f64, f64) {
     let s = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
     (s(u.ru_utime), s(u.ru_stime))
+}
+
+/// User and system CPU seconds of the whole process, all threads.
+pub fn cpu_seconds() -> (f64, f64) {
+    user_system(&rusage(libc::RUSAGE_SELF))
+}
+
+/// The calling thread's alone: a camera's own share where several run.
+pub fn thread_cpu_seconds() -> (f64, f64) {
+    user_system(&rusage(libc::RUSAGE_THREAD))
+}
+
+/// The process's peak resident set, in MiB.
+pub fn peak_rss_mib() -> f64 {
+    // Linux reports kilobytes.
+    rusage(libc::RUSAGE_SELF).ru_maxrss as f64 / 1024.0
 }
 
 pub fn picture(frame: &Frame) -> Result<Picture> {
@@ -130,20 +149,127 @@ impl MotionBlit {
     }
 }
 
+/// Where a camera's samples fall when several share the pools: on
+/// `epoch + offset + k * interval`, so cameras given offsets i/N of the
+/// interval do not all come due together.
+#[derive(Debug, Clone, Copy)]
+pub struct Grid {
+    pub epoch: Instant,
+    pub offset: Duration,
+    pub interval: Duration,
+}
+
+impl Grid {
+    /// The first of this grid's instants at or after `now`.
+    pub fn slot(&self, now: Instant) -> Instant {
+        let first = self.epoch + self.offset;
+        let Some(late) = now.checked_duration_since(first) else {
+            return first;
+        };
+        let k = (late.as_secs_f64() / self.interval.as_secs_f64()).ceil();
+        let at = first + self.interval.mul_f64(k);
+        // Float rounding can land a hair before `now`.
+        if at < now {
+            at + self.interval
+        } else {
+            at
+        }
+    }
+}
+
 /// When the sample at `t` on the timeline is due, the clock starting
-/// (`origin`) at the first one reached; `None` when it is reached at or past
-/// the next sample's (`next_t`) due time, so a newer one is waiting and this
-/// one is skipped.
+/// (`origin`) at the first one reached — then, or with a `grid` at its next
+/// instant; `None` when it is reached at or past the next sample's
+/// (`next_t`) due time, so a newer one is waiting and this one is skipped.
 fn due_at(
     origin: &mut Option<Instant>,
     now: Instant,
     t: f64,
     next_t: f64,
     skip: f64,
+    grid: Option<&Grid>,
 ) -> Option<Instant> {
     let since = |at: f64| Duration::from_secs_f64((at - skip).max(0.0));
-    let origin = *origin.get_or_insert_with(|| now.checked_sub(since(t)).unwrap_or(now));
+    let origin = *origin.get_or_insert_with(|| {
+        let first = grid.map_or(now, |g| g.slot(now));
+        first.checked_sub(since(t)).unwrap_or(first)
+    });
     (now < origin + since(next_t)).then(|| origin + since(t))
+}
+
+/// What the pacer makes of a picture reached on the timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sample {
+    /// Between samples: not one of the `--fps` pictures.
+    Between,
+    /// A sample, skipped since the next is already due.
+    Skip,
+    /// A sample to process, in real time held until it is due.
+    Process(Option<Instant>),
+}
+
+/// `--fps` samples of a file's timeline from `--skip-secs` on, and in real
+/// time when each is due, which it skips, and each processed one's latency.
+#[derive(Debug, Clone)]
+pub struct Pacer {
+    fps: f64,
+    skip: f64,
+    realtime: bool,
+    grid: Option<Grid>,
+    next_t: f64,
+    /// `--pace realtime`: when the timeline's `--skip-secs` was due.
+    origin: Option<Instant>,
+    /// Samples skipped because a newer one was due when they were reached.
+    pub skipped: u64,
+    /// Due to result, ms, per processed sample in real time.
+    pub latency: Vec<f64>,
+}
+
+impl Pacer {
+    pub fn new(fps: f64, skip: f64, realtime: bool, grid: Option<Grid>) -> Self {
+        Self {
+            fps,
+            skip,
+            realtime,
+            grid,
+            next_t: skip,
+            origin: None,
+            skipped: 0,
+            latency: Vec::new(),
+        }
+    }
+
+    /// The picture at `t` on the timeline, reached at `now`.
+    pub fn offer(&mut self, t: f64, now: Instant) -> Sample {
+        if t + 1e-9 < self.next_t {
+            return Sample::Between;
+        }
+        self.next_t += 1.0 / self.fps;
+        if !self.realtime {
+            return Sample::Process(None);
+        }
+        match due_at(
+            &mut self.origin,
+            now,
+            t,
+            self.next_t,
+            self.skip,
+            self.grid.as_ref(),
+        ) {
+            Some(at) => Sample::Process(Some(at)),
+            None => {
+                self.skipped += 1;
+                Sample::Skip
+            }
+        }
+    }
+
+    /// A processed sample due `at` has its result now: its latency, ms.
+    pub fn done(&mut self, at: Instant) -> f64 {
+        let ms = at.elapsed().as_secs_f64() * 1e3;
+        self.latency.push(ms);
+        ms
+    }
 }
 
 /// Why a run stopped.
@@ -153,6 +279,15 @@ enum End {
     MaxFrames,
     Duration,
     Stall,
+    /// Another camera of the run failed.
+    Stopped,
+}
+
+/// A camera of a multi-camera run: its index (its pool lane and its tag in
+/// status lines), when it started, and the flag any failing camera sets.
+pub struct Cam<'a> {
+    pub index: usize,
+    pub stop: &'a std::sync::atomic::AtomicBool,
 }
 
 /// Per label: distinct ids of tracks that became true positives, their
@@ -169,8 +304,11 @@ struct State<'a> {
     pipeline: Option<(Pipeline, Option<MotionBlit>, Geometry)>,
     shown: u64,
     k: usize,
-    next_t: f64,
+    pacer: Pacer,
     started: Instant,
+    /// `--duration`'s end, for the whole run.
+    deadline: Option<Instant>,
+    cam: Option<Cam<'a>>,
     last: Instant,
     /// Process CPU (user, system) when the last frame's record was made.
     cpu_mark: (f64, f64),
@@ -179,12 +317,6 @@ struct State<'a> {
     labels: Labels,
     /// The status interval's start: when, frames, region passes, CPU.
     interval: (Instant, usize, f64, f64),
-    /// `--pace realtime`: when the timeline's `--skip-secs` was due.
-    origin: Option<Instant>,
-    /// Samples skipped because a newer one was due when they were reached.
-    skipped: u64,
-    /// Due to result, ms, per processed sample in real time.
-    latency: Vec<f64>,
     /// The AU feeding started at (`--skip-secs`).
     start_au: usize,
 }
@@ -193,15 +325,80 @@ fn cpu_total(c: (f64, f64)) -> f64 {
     c.0 + c.1
 }
 
-impl State<'_> {
+impl<'a> State<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        opts: &'a Opts,
+        rga: Rga,
+        heap: DmaHeap,
+        region: &'a Pool,
+        full: Option<&'a Pool>,
+        started: Instant,
+        deadline: Option<Instant>,
+        grid: Option<Grid>,
+        cam: Option<Cam<'a>>,
+    ) -> Result<Self> {
+        let out = opts
+            .out
+            .as_ref()
+            .map(|p| File::create(tmp(p)).map(BufWriter::new))
+            .transpose()
+            .context("creating --out")?;
+        let mut s = Self {
+            pacer: Pacer::new(opts.fps, opts.skip_secs, opts.realtime, grid),
+            start_au: 0,
+            opts,
+            rga,
+            heap,
+            region,
+            full,
+            pipeline: None,
+            shown: 0,
+            k: 0,
+            started,
+            deadline,
+            cam,
+            last: started,
+            cpu_mark: (0.0, 0.0),
+            out,
+            recs: Vec::new(),
+            labels: Labels::new(),
+            interval: (started, 0, 0.0, 0.0),
+        };
+        s.cpu_mark = s.cpu();
+        s.interval.3 = cpu_total(s.cpu_mark);
+        Ok(s)
+    }
+
+    /// The CPU this run's figures count: the process's, or with several
+    /// cameras this camera's own thread (its pool passes are apart, in
+    /// `pass_cpu_ms`).
+    fn cpu(&self) -> (f64, f64) {
+        if self.cam.is_some() {
+            thread_cpu_seconds()
+        } else {
+            cpu_seconds()
+        }
+    }
+
+    fn tag(&self) -> String {
+        self.cam
+            .as_ref()
+            .map_or(String::new(), |c| format!("cam {}: ", c.index))
+    }
+
     fn done(&self) -> Option<End> {
         if self.opts.max_frames > 0 && self.k >= self.opts.max_frames {
             return Some(End::MaxFrames);
         }
-        let over = self
-            .opts
-            .duration
-            .is_some_and(|d| self.started.elapsed().as_secs_f64() >= d);
+        if self
+            .cam
+            .as_ref()
+            .is_some_and(|c| c.stop.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Some(End::Stopped);
+        }
+        let over = self.deadline.is_some_and(|d| Instant::now() >= d);
         over.then_some(End::Duration)
     }
 
@@ -211,26 +408,21 @@ impl State<'_> {
         let i = self.shown;
         self.shown += 1;
         let t = i as f64 / self.opts.src_fps;
-        if self.done().is_some() || t + 1e-9 < self.next_t {
+        if self.done().is_some() {
             return Ok(());
         }
         let decode = self.last.elapsed().as_secs_f64() * 1e3;
-        self.next_t += 1.0 / self.opts.fps;
-        let mut due = None;
-        if self.opts.realtime {
-            let skip = self.opts.skip_secs;
-            let Some(at) = due_at(&mut self.origin, Instant::now(), t, self.next_t, skip) else {
-                self.skipped += 1;
-                return Ok(());
-            };
+        let due = match self.pacer.offer(t, Instant::now()) {
+            Sample::Between | Sample::Skip => return Ok(()),
+            Sample::Process(due) => due,
+        };
+        if let Some(at) = due {
             thread::sleep(at.saturating_duration_since(Instant::now()));
-            due = Some(at);
         }
         let mut rec = self.process(&frame, t, i, decode)?;
         if let Some(at) = due {
-            let ms = at.elapsed().as_secs_f64() * 1e3;
+            let ms = self.pacer.done(at);
             rec["latency_ms"] = round_to(ms, 3).into();
-            self.latency.push(ms);
         }
         drop(frame);
         self.record(rec)?;
@@ -248,7 +440,7 @@ impl State<'_> {
     }
 
     fn process(&mut self, frame: &Frame, t: f64, i: u64, decode: f64) -> Result<Value> {
-        let cpu_before = cpu_seconds();
+        let cpu_before = self.cpu();
         let p = picture(frame)?;
         let g = frame.geometry();
         let shape = (p.height as usize, p.width as usize);
@@ -293,13 +485,17 @@ impl State<'_> {
         let (reply, done) = channel();
         let full_pool = self.full.unwrap_or(self.region);
         let full_map = plan.full.map(|_| letterbox_crop(w, h, full_pool.side));
+        let lane = self.cam.as_ref().map_or(0, |c| c.index);
         if let Some((crop, _)) = full_map {
-            full_pool.submit(Job {
-                index: 0,
-                picture: p,
-                crop,
-                reply: reply.clone(),
-            })?;
+            full_pool.submit_on(
+                lane,
+                Job {
+                    index: 0,
+                    picture: p,
+                    crop,
+                    reply: reply.clone(),
+                },
+            )?;
         }
         let maps: Vec<Mapping> = plan
             .regions
@@ -313,12 +509,13 @@ impl State<'_> {
                     crop,
                     reply: reply.clone(),
                 };
-                self.region.submit(job).map(|()| m)
+                self.region.submit_on(lane, job).map(|()| m)
             })
             .collect::<Result<_>>()?;
         drop(reply);
         let mut rows = vec![None; maps.len() + 1];
-        let (mut crop_ms, mut card_ms, mut head_ms, mut pass_cpu) = (0.0, 0.0, 0.0, 0.0);
+        let (mut crop_ms, mut card_ms, mut head_ms, mut pass_cpu, mut wait_ms) =
+            (0.0, 0.0, 0.0, 0.0, 0.0);
         let n = maps.len() + usize::from(full_map.is_some());
         let pools: Vec<&Pool> = [Some(self.region), self.full]
             .into_iter()
@@ -330,6 +527,7 @@ impl State<'_> {
             card_ms += d.run_ms;
             head_ms += d.decode_ms;
             pass_cpu += d.cpu_ms;
+            wait_ms += d.wait_ms;
             match d.rows {
                 Ok(r) => rows[d.index] = Some(r),
                 Err(e) => failed = failed.or(Some(e)),
@@ -354,6 +552,7 @@ impl State<'_> {
             ("crop", crop_ms),
             ("card", card_ms),
             ("head", head_ms),
+            ("wait", wait_ms),
             ("detect", t4 - t3),
             ("track", t5 - t4),
         ] {
@@ -362,7 +561,7 @@ impl State<'_> {
         rec["ms"] = Value::Object(ms);
         rec["src_frame"] = i.into();
         rec["pass_cpu_ms"] = round_to(pass_cpu, 3).into();
-        let cpu = cpu_seconds();
+        let cpu = self.cpu();
         rec["cpu_process_ms"] = round_to((cpu_total(cpu) - cpu_total(cpu_before)) * 1e3, 3).into();
         Ok(rec)
     }
@@ -371,7 +570,7 @@ impl State<'_> {
     /// one is due. `cpu_ms` is all the process's CPU since the last record:
     /// this frame's processing and the decoding and reading before it.
     fn record(&mut self, mut rec: Value) -> Result<()> {
-        let cpu = cpu_seconds();
+        let cpu = self.cpu();
         rec["cpu_ms"] = round_to((cpu_total(cpu) - cpu_total(self.cpu_mark)) * 1e3, 3).into();
         self.cpu_mark = cpu;
         if let Some(out) = &mut self.out {
@@ -394,7 +593,8 @@ impl State<'_> {
         }
         if !self.opts.quiet && self.k.is_multiple_of(25) {
             eprintln!(
-                "frame {}: {} regions + {} full, {} dets, {} ms",
+                "{}frame {}: {} regions + {} full, {} dets, {} ms",
+                self.tag(),
                 self.k,
                 rec["n_region_passes"],
                 rec["n_full_passes"],
@@ -433,7 +633,8 @@ impl State<'_> {
             }
             let wall = since.elapsed().as_secs_f64();
             eprintln!(
-                "status {:.0} s: {n} frames in {wall:.0} s, {:.2} regions/frame, tracked now {present:?}, {:.2} cores busy",
+                "{}status {:.0} s: {n} frames in {wall:.0} s, {:.2} regions/frame, tracked now {present:?}, {:.2} cores busy",
+                self.tag(),
                 self.started.elapsed().as_secs_f64(),
                 (passes - passes0) / n.max(1) as f64,
                 (cpu_total(cpu) - cpu0) / wall
@@ -463,7 +664,7 @@ fn summary(s: &State, wall: f64, cpu: (f64, f64), dec: &MppDecoder, end: End) ->
     };
     let ms = |r: &Value, st: &str| r["ms"][st].as_f64().unwrap_or(0.0);
     let mut stage = Map::new();
-    for st in STAGES.iter().chain(["card", "head"].iter()) {
+    for st in STAGES.iter().chain(["card", "head", "wait"].iter()) {
         let v: Vec<f64> = recs.iter().map(|r| ms(r, st)).collect();
         stage.insert((*st).into(), json!({"mean": mean(&v), "p95": p95(&v)}));
     }
@@ -518,11 +719,11 @@ fn summary(s: &State, wall: f64, cpu: (f64, f64), dec: &MppDecoder, end: End) ->
     let stats = dec.stats();
     let o = s.opts;
     let passes = rp.iter().sum::<f64>() + fp.iter().sum::<f64>();
-    let lat = &s.latency;
+    let lat = &s.pacer.latency;
     let realtime = (o.realtime && !o.live).then(|| {
         json!({
-            "frames_due": recs.len() as u64 + s.skipped, "frames_processed": recs.len(),
-            "frames_skipped": s.skipped,
+            "frames_due": recs.len() as u64 + s.pacer.skipped, "frames_processed": recs.len(),
+            "frames_skipped": s.pacer.skipped,
             "latency_ms": {
                 "mean": (!lat.is_empty()).then(|| round_to(lat.iter().sum::<f64>() / lat.len() as f64, 2)),
                 "p95": p95(lat), "max": lat.iter().copied().reduce(f64::max).map(|m| round_to(m, 2)),
@@ -590,10 +791,20 @@ fn put(
     Ok(())
 }
 
-fn file(s: &mut State, dec: &mut MppDecoder) -> Result<End> {
+/// A file's run; `shared` is its bytes when the run already holds them
+/// (cameras on one clip read it once).
+fn file(s: &mut State, dec: &mut MppDecoder, shared: Option<&[u8]>) -> Result<End> {
     let o = s.opts;
-    let data = std::fs::read(&o.input).with_context(|| format!("reading {}", o.input.display()))?;
-    let aus = split(&data);
+    let owned;
+    let data = match shared {
+        Some(d) => d,
+        None => {
+            owned = std::fs::read(&o.input)
+                .with_context(|| format!("reading {}", o.input.display()))?;
+            &owned[..]
+        }
+    };
+    let aus = split(data);
     ensure!(
         !aus.is_empty(),
         "{} holds no H.264 access units",
@@ -606,7 +817,7 @@ fn file(s: &mut State, dec: &mut MppDecoder) -> Result<End> {
         o.skip_secs,
         aus.len()
     );
-    let (at, params) = seek(&data, &aus, first);
+    let (at, params) = seek(data, &aus, first);
     s.start_au = at;
     s.shown = at as u64;
     for (index, au) in aus.iter().enumerate().skip(at) {
@@ -742,7 +953,8 @@ fn live(s: &mut State, dec: &mut MppDecoder) -> Result<End> {
     Ok(end)
 }
 
-pub fn run(o: &Opts) -> Result<()> {
+/// The region pool and, with `--full-model`, the full-frame pool.
+pub fn pools(o: &Opts) -> Result<(crate::card::Hw, Pool, Option<Pool>)> {
     let hw = crate::hw(o)?;
     let region = Pool::open("region", &hw, &o.model, &o.masks, true)?;
     let full_hw = crate::card::Hw {
@@ -754,41 +966,31 @@ pub fn run(o: &Opts) -> Result<()> {
         .as_ref()
         .map(|m| Pool::open("full", &full_hw, m, &o.full_masks, true))
         .transpose()?;
+    Ok((hw, region, full))
+}
+
+pub fn run(o: &Opts) -> Result<()> {
+    let (hw, region, full) = pools(o)?;
     let mut dec = MppDecoder::open()?;
-    let out = o
-        .out
-        .as_ref()
-        .map(|p| File::create(tmp(p)).map(BufWriter::new))
-        .transpose()
-        .context("creating --out")?;
+    let heap = DmaHeap::open(&hw.heap)?;
     let started = Instant::now();
+    let deadline = o.duration.map(|d| started + Duration::from_secs_f64(d));
     let cpu0 = cpu_seconds();
-    let mut s = State {
-        origin: None,
-        skipped: 0,
-        latency: Vec::new(),
-        start_au: 0,
-        opts: o,
-        rga: hw.rga,
-        heap: DmaHeap::open(&hw.heap)?,
-        region: &region,
-        full: full.as_ref(),
-        pipeline: None,
-        shown: 0,
-        k: 0,
-        next_t: o.skip_secs,
+    let mut s = State::new(
+        o,
+        hw.rga,
+        heap,
+        &region,
+        full.as_ref(),
         started,
-        last: started,
-        cpu_mark: cpu0,
-        out,
-        recs: Vec::new(),
-        labels: Labels::new(),
-        interval: (started, 0, 0.0, cpu_total(cpu0)),
-    };
+        deadline,
+        None,
+        None,
+    )?;
     let end = if o.live {
         live(&mut s, &mut dec)?
     } else {
-        file(&mut s, &mut dec)?
+        file(&mut s, &mut dec, None)?
     };
     let wall = started.elapsed().as_secs_f64();
     let cpu1 = cpu_seconds();
@@ -812,10 +1014,69 @@ pub fn run(o: &Opts) -> Result<()> {
     Ok(())
 }
 
+/// One camera of a multi-camera run, finished: its summary and the
+/// latency of each processed sample (for the run's percentiles).
+pub struct CamRun {
+    pub summary: Value,
+    pub latency: Vec<f64>,
+}
+
+/// One camera on the shared pools, on the calling thread: `o` is the run's
+/// options with this camera's clip (`data`, its bytes), `--skip-secs` and
+/// `--out` file. Its
+/// samples fall on `grid` (in real time); it stops at `deadline`, or when
+/// `cam.stop` is set. Its CPU figures are this thread's (decode feeding,
+/// motion, selection, merge and tracker); its passes' are `pass_cpu_ms`.
+#[allow(clippy::too_many_arguments)]
+pub fn camera(
+    o: &Opts,
+    hw: &crate::card::Hw,
+    region: &Pool,
+    full: Option<&Pool>,
+    deadline: Option<Instant>,
+    grid: Option<Grid>,
+    cam: Cam,
+    data: &[u8],
+) -> Result<CamRun> {
+    let mut dec = MppDecoder::open()?;
+    let heap = DmaHeap::open(&hw.heap)?;
+    let started = Instant::now();
+    let cpu0 = thread_cpu_seconds();
+    let mut s = State::new(
+        o,
+        hw.rga,
+        heap,
+        region,
+        full,
+        started,
+        deadline,
+        grid,
+        Some(cam),
+    )?;
+    let end = file(&mut s, &mut dec, Some(data))?;
+    let wall = started.elapsed().as_secs_f64();
+    let cpu1 = thread_cpu_seconds();
+    let mut sum = summary(&s, wall, (cpu1.0 - cpu0.0, cpu1.1 - cpu0.1), &dec, end);
+    if let Some(m) = sum.as_object_mut() {
+        // The pools are the run's, reported once in its totals.
+        m.remove("backends");
+        m.insert("cpu_scope".into(), "camera thread".into());
+    }
+    if let (Some(mut w), Some(p)) = (s.out.take(), &o.out) {
+        w.flush()?;
+        drop(w);
+        std::fs::rename(tmp(p), p)?;
+    }
+    Ok(CamRun {
+        summary: sum,
+        latency: std::mem::take(&mut s.pacer.latency),
+    })
+}
+
 /// The summary as one `result key=value ...` line, for scripts without a
 /// JSON reader: the figures as numbers, and the ones a shell totals again
 /// as integers (`*100` hundredths, `_ms` whole ms).
-fn result_line(sum: &Value) -> String {
+pub fn result_line(sum: &Value) -> String {
     let f = |v: &Value| v.as_f64().unwrap_or(-1.0);
     let rt = &sum["realtime"];
     let pairs = [
@@ -871,18 +1132,24 @@ mod tests {
         let ms = |v: u64| Duration::from_millis(v);
         let mut origin = None;
         // 30 s into the file at 5 fps: the first sample starts the clock.
-        assert_eq!(due_at(&mut origin, start, 30.0, 30.2, 30.0), Some(start));
+        assert_eq!(
+            due_at(&mut origin, start, 30.0, 30.2, 30.0, None),
+            Some(start)
+        );
         // The next, reached early, is due 200 ms on.
         assert_eq!(
-            due_at(&mut origin, start + ms(50), 30.2, 30.4, 30.0),
+            due_at(&mut origin, start + ms(50), 30.2, 30.4, 30.0, None),
             Some(start + ms(200))
         );
         // Reached late but before the one after it: processed late.
         assert_eq!(
-            due_at(&mut origin, start + ms(550), 30.4, 30.6, 30.0),
+            due_at(&mut origin, start + ms(550), 30.4, 30.6, 30.0, None),
             Some(start + ms(400))
         );
         // Reached once the one after it is due: skipped.
-        assert_eq!(due_at(&mut origin, start + ms(800), 30.6, 30.8, 30.0), None);
+        assert_eq!(
+            due_at(&mut origin, start + ms(800), 30.6, 30.8, 30.0, None),
+            None
+        );
     }
 }

@@ -5,11 +5,18 @@
 //! the RK1820 card's (`rknn3`, each on its own core mask) or the RK3576's
 //! own NPU (`rknn2`, librknnrt, no core mask), whose passes also decode the
 //! int8 head on the context's thread.
+//!
+//! Several cameras may share one pool: each submits on its own lane, and a
+//! free context takes the oldest job of the next lane in turn that has one
+//! (round-robin between lanes, FIFO within a lane), so one camera's burst
+//! of passes delays another's by at most one pass per context, not the
+//! whole burst. With one lane this is the plain FIFO it always was.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -145,6 +152,8 @@ pub struct Done {
     pub decode_ms: f64,
     /// The context thread's CPU time over the pass.
     pub cpu_ms: f64,
+    /// From the submit to a context taking the job.
+    pub wait_ms: f64,
 }
 
 /// One pass's rows and wall times.
@@ -191,6 +200,7 @@ struct Stats {
     decode_ms: f64,
     decodes: u64,
     cpu_ms: f64,
+    wait_ms: f64,
     /// What the context is doing now, or last did.
     at: String,
 }
@@ -237,10 +247,42 @@ fn lock(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The pool's pending jobs, one FIFO lane per submitter, taken
+/// round-robin between the lanes that have any.
+#[derive(Default)]
+pub(crate) struct Lanes {
+    lanes: BTreeMap<usize, VecDeque<(Job, Instant)>>,
+    /// The lane served first next time, or the first above it with jobs.
+    next: usize,
+    closed: bool,
+}
+
+impl Lanes {
+    pub(crate) fn push(&mut self, lane: usize, job: Job) {
+        self.lanes
+            .entry(lane)
+            .or_default()
+            .push_back((job, Instant::now()));
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<(Job, Instant)> {
+        let lane = self
+            .lanes
+            .range(self.next..)
+            .chain(self.lanes.range(..self.next))
+            .find(|(_, q)| !q.is_empty())
+            .map(|(&l, _)| l)?;
+        self.next = lane + 1;
+        self.lanes.get_mut(&lane).and_then(VecDeque::pop_front)
+    }
+}
+
+type Queue = (Mutex<Lanes>, Condvar);
+
 pub struct Pool {
     pub name: String,
     pub side: u32,
-    tx: Option<Sender<Job>>,
+    queue: Arc<Queue>,
     workers: Vec<JoinHandle<()>>,
     shared: Arc<Mutex<Shared>>,
     watchdog: Duration,
@@ -386,18 +428,24 @@ impl Context for NpuContext {
 /// `--ctx-init serial`: contexts are created, loaded and bound one at a time.
 static INIT: Mutex<()> = Mutex::new(());
 
-fn work(
-    mut ctx: Box<dyn Context>,
-    jobs: &Mutex<Receiver<Job>>,
-    shared: &Mutex<Shared>,
-    slot: usize,
-) {
+/// The next job, waiting for one; `None` once the pool is closed and
+/// drained.
+fn take(queue: &Queue) -> Option<(Job, Instant)> {
+    let mut lanes = queue.0.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let job = match jobs.lock() {
-            Ok(rx) => rx.recv(),
-            Err(_) => return,
-        };
-        let Ok(job) = job else { return };
+        if let Some(job) = lanes.pop() {
+            return Some(job);
+        }
+        if lanes.closed {
+            return None;
+        }
+        lanes = queue.1.wait(lanes).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn work(mut ctx: Box<dyn Context>, queue: &Queue, shared: &Mutex<Shared>, slot: usize) {
+    while let Some((job, queued)) = take(queue) {
+        let wait_ms = queued.elapsed().as_secs_f64() * 1e3;
         let first = lock(shared).stats[slot].passes == 0;
         let step = |at: &str| lock(shared).step(slot, &format!("job {}: {at}", job.index), first);
         let cpu = thread_cpu_ms();
@@ -410,6 +458,7 @@ fn work(
             st.blit_ms += pass.blit_ms;
             st.run_ms += pass.run_ms;
             st.cpu_ms += cpu_ms;
+            st.wait_ms += wait_ms;
             if let Some(d) = pass.decode_ms {
                 st.decode_ms += d;
                 st.decodes += 1;
@@ -423,6 +472,7 @@ fn work(
             run_ms: pass.run_ms,
             decode_ms: pass.decode_ms.unwrap_or(0.0),
             cpu_ms,
+            wait_ms,
         });
     }
 }
@@ -503,8 +553,7 @@ impl Pool {
         echo: bool,
         open: Opener,
     ) -> Result<Self> {
-        let (tx, rx) = channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
+        let queue: Arc<Queue> = Arc::default();
         let stats = masks
             .iter()
             .map(|&mask| Stats {
@@ -523,8 +572,8 @@ impl Pool {
             .iter()
             .enumerate()
             .map(|(slot, &mask)| {
-                let (rx, shared, ready, open) = (
-                    Arc::clone(&rx),
+                let (queue, shared, ready, open) = (
+                    Arc::clone(&queue),
                     Arc::clone(&shared),
                     ready_tx.clone(),
                     Arc::clone(&open),
@@ -543,7 +592,7 @@ impl Pool {
                             // kept for the thread's life.
                             let _ = ready.send(Ok(ctx.side()));
                             drop(ready);
-                            work(ctx, &rx, &shared, slot);
+                            work(ctx, &queue, &shared, slot);
                         }
                         Err(e) => {
                             lock(&shared).step(slot, "failed to open", true);
@@ -557,7 +606,7 @@ impl Pool {
         let mut pool = Self {
             name: name.into(),
             side: 0,
-            tx: Some(tx),
+            queue,
             workers,
             shared,
             watchdog,
@@ -612,12 +661,39 @@ impl Pool {
     }
 
     pub fn submit(&self, job: Job) -> Result<()> {
-        let tx = self
-            .tx
-            .as_ref()
-            .ok_or_else(|| anyhow!("{} is closed", self.name))?;
-        tx.send(job)
-            .map_err(|_| anyhow!("{}: every context has stopped", self.name))
+        self.submit_on(0, job)
+    }
+
+    /// A job on `lane` (a camera's), served round-robin with the others.
+    pub fn submit_on(&self, lane: usize, job: Job) -> Result<()> {
+        if self.workers.iter().all(JoinHandle::is_finished) {
+            bail!("{}: every context has stopped", self.name);
+        }
+        let mut lanes = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+        if lanes.closed {
+            bail!("{} is closed", self.name);
+        }
+        lanes.push(lane, job);
+        drop(lanes);
+        self.queue.1.notify_one();
+        Ok(())
+    }
+
+    /// Summed over every context's passes: the run's ms, and the whole
+    /// pass's (blit, run and a separate decode).
+    pub fn busy_ms(&self) -> (f64, f64) {
+        let s = lock(&self.shared);
+        let run = s.stats.iter().map(|c| c.run_ms).sum::<f64>();
+        let whole = s
+            .stats
+            .iter()
+            .map(|c| c.blit_ms + c.run_ms + c.decode_ms)
+            .sum();
+        (run, whole)
+    }
+
+    pub fn passes(&self) -> u64 {
+        lock(&self.shared).stats.iter().map(|c| c.passes).sum()
     }
 
     pub fn report(&self) -> Value {
@@ -645,6 +721,7 @@ impl Pool {
                 "run_ms": per(sum(&|c| c.run_ms), passes),
                 "decode_ms": (decodes > 0).then(|| per(sum(&|c| c.decode_ms), decodes)),
                 "cpu_ms": per(sum(&|c| c.cpu_ms), passes),
+                "wait_ms": per(sum(&|c| c.wait_ms), passes),
             },
         })
     }
@@ -671,7 +748,12 @@ pub fn collect(done: &Receiver<Done>, n: usize, pools: &[&Pool]) -> Result<Vec<D
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.tx = None;
+        self.queue
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed = true;
+        self.queue.1.notify_all();
         let hung = self.hung.load(Relaxed);
         for w in self.workers.drain(..) {
             // A hung thread would block the join for ever; it is left behind.
@@ -763,6 +845,39 @@ mod tests {
             (Some(128), Some(3.0))
         );
         assert_eq!(per["decode_ms"].as_f64(), Some(1.0));
+    }
+
+    /// Lanes are served in turn, each in its own order, whatever was
+    /// queued first; one lane alone is FIFO.
+    #[test]
+    fn lanes_are_served_round_robin_and_each_in_order() {
+        let (reply, _done) = channel();
+        let job = |index| Job {
+            index,
+            picture: picture(),
+            crop: crop(),
+            reply: reply.clone(),
+        };
+        let mut lanes = Lanes::default();
+        for i in 0..5 {
+            lanes.push(0, job(i));
+        }
+        lanes.push(1, job(10));
+        lanes.push(1, job(11));
+        lanes.push(3, job(30));
+        let order: Vec<usize> = std::iter::from_fn(|| lanes.pop().map(|j| j.0.index)).collect();
+        assert_eq!(order, [0, 10, 30, 1, 11, 2, 3, 4]);
+        // Lane 0 was served last, so lane 1 goes first though queued first.
+        lanes.push(1, job(12));
+        lanes.push(0, job(5));
+        assert_eq!(lanes.pop().map(|j| j.0.index), Some(12));
+        assert_eq!(lanes.pop().map(|j| j.0.index), Some(5));
+        let mut one = Lanes::default();
+        for i in 0..4 {
+            one.push(0, job(i));
+        }
+        let order: Vec<usize> = std::iter::from_fn(|| one.pop().map(|j| j.0.index)).collect();
+        assert_eq!(order, [0, 1, 2, 3]);
     }
 
     #[test]
