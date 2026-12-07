@@ -3,7 +3,11 @@
 //! the prototype's summary at the end, with the process's CPU time.
 //!
 //! A file is paced by its own timeline: pictures sampled at `--fps` of
-//! `--src-fps` (display order), fed flat out or held to real time. A live
+//! `--src-fps` (display order) from `--skip-secs` on, fed flat out or held to
+//! real time. In real time a sample is due at its place on the timeline
+//! (the clock starting at the first sample); one reached when the next is
+//! already due is skipped, as a camera's frame is dropped while the last is
+//! still being processed, and a processed one's latency is due to result. A live
 //! stream (stdin or a FIFO) is its own clock: every AU that has arrived is
 //! decoded, only the newest picture is kept, and it is processed once
 //! `1/--fps` has passed since the last; so a slow frame makes the next skip
@@ -20,7 +24,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, ensure, Context as _, Result};
 use serde_json::{json, Map, Value};
 
-use crate::annexb::{split, Splitter};
+use crate::annexb::{seek, split, Splitter};
 use crate::board::dma::{DmaBuf, DmaHeap};
 use crate::board::mpp::{Frame, Geometry, MppDecoder, Put};
 use crate::card::{collect, letterbox_crop, region_crop, Job, Pool};
@@ -126,6 +130,22 @@ impl MotionBlit {
     }
 }
 
+/// When the sample at `t` on the timeline is due, the clock starting
+/// (`origin`) at the first one reached; `None` when it is reached at or past
+/// the next sample's (`next_t`) due time, so a newer one is waiting and this
+/// one is skipped.
+fn due_at(
+    origin: &mut Option<Instant>,
+    now: Instant,
+    t: f64,
+    next_t: f64,
+    skip: f64,
+) -> Option<Instant> {
+    let since = |at: f64| Duration::from_secs_f64((at - skip).max(0.0));
+    let origin = *origin.get_or_insert_with(|| now.checked_sub(since(t)).unwrap_or(now));
+    (now < origin + since(next_t)).then(|| origin + since(t))
+}
+
 /// Why a run stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
@@ -159,6 +179,14 @@ struct State<'a> {
     labels: Labels,
     /// The status interval's start: when, frames, region passes, CPU.
     interval: (Instant, usize, f64, f64),
+    /// `--pace realtime`: when the timeline's `--skip-secs` was due.
+    origin: Option<Instant>,
+    /// Samples skipped because a newer one was due when they were reached.
+    skipped: u64,
+    /// Due to result, ms, per processed sample in real time.
+    latency: Vec<f64>,
+    /// The AU feeding started at (`--skip-secs`).
+    start_au: usize,
 }
 
 fn cpu_total(c: (f64, f64)) -> f64 {
@@ -187,14 +215,25 @@ impl State<'_> {
             return Ok(());
         }
         let decode = self.last.elapsed().as_secs_f64() * 1e3;
+        self.next_t += 1.0 / self.opts.fps;
+        let mut due = None;
         if self.opts.realtime {
-            let due = self.started + Duration::from_secs_f64(t);
-            thread::sleep(due.saturating_duration_since(Instant::now()));
+            let skip = self.opts.skip_secs;
+            let Some(at) = due_at(&mut self.origin, Instant::now(), t, self.next_t, skip) else {
+                self.skipped += 1;
+                return Ok(());
+            };
+            thread::sleep(at.saturating_duration_since(Instant::now()));
+            due = Some(at);
         }
-        let rec = self.process(&frame, t, i, decode)?;
+        let mut rec = self.process(&frame, t, i, decode)?;
+        if let Some(at) = due {
+            let ms = at.elapsed().as_secs_f64() * 1e3;
+            rec["latency_ms"] = round_to(ms, 3).into();
+            self.latency.push(ms);
+        }
         drop(frame);
         self.record(rec)?;
-        self.next_t += 1.0 / self.opts.fps;
         Ok(())
     }
 
@@ -279,7 +318,7 @@ impl State<'_> {
             .collect::<Result<_>>()?;
         drop(reply);
         let mut rows = vec![None; maps.len() + 1];
-        let (mut crop_ms, mut card_ms) = (0.0, 0.0);
+        let (mut crop_ms, mut card_ms, mut head_ms, mut pass_cpu) = (0.0, 0.0, 0.0, 0.0);
         let n = maps.len() + usize::from(full_map.is_some());
         let pools: Vec<&Pool> = [Some(self.region), self.full]
             .into_iter()
@@ -289,6 +328,8 @@ impl State<'_> {
         for d in collect(&done, n, &pools)? {
             crop_ms += d.blit_ms;
             card_ms += d.run_ms;
+            head_ms += d.decode_ms;
+            pass_cpu += d.cpu_ms;
             match d.rows {
                 Ok(r) => rows[d.index] = Some(r),
                 Err(e) => failed = failed.or(Some(e)),
@@ -312,6 +353,7 @@ impl State<'_> {
             ("select", t3 - t2),
             ("crop", crop_ms),
             ("card", card_ms),
+            ("head", head_ms),
             ("detect", t4 - t3),
             ("track", t5 - t4),
         ] {
@@ -319,6 +361,7 @@ impl State<'_> {
         }
         rec["ms"] = Value::Object(ms);
         rec["src_frame"] = i.into();
+        rec["pass_cpu_ms"] = round_to(pass_cpu, 3).into();
         let cpu = cpu_seconds();
         rec["cpu_process_ms"] = round_to((cpu_total(cpu) - cpu_total(cpu_before)) * 1e3, 3).into();
         Ok(rec)
@@ -368,6 +411,7 @@ impl State<'_> {
             "n_region_passes": rec["n_region_passes"], "n_full_passes": rec["n_full_passes"],
             "overflow": rec["overflow"], "regions": rec["regions"], "ms": rec["ms"],
             "n_motion": rec["n_motion"], "cpu_ms": rec["cpu_ms"], "cpu_process_ms": rec["cpu_process_ms"],
+            "pass_cpu_ms": rec["pass_cpu_ms"],
         }));
         self.k += 1;
         self.last = Instant::now();
@@ -419,7 +463,7 @@ fn summary(s: &State, wall: f64, cpu: (f64, f64), dec: &MppDecoder, end: End) ->
     };
     let ms = |r: &Value, st: &str| r["ms"][st].as_f64().unwrap_or(0.0);
     let mut stage = Map::new();
-    for st in STAGES.iter().chain(["card"].iter()) {
+    for st in STAGES.iter().chain(["card", "head"].iter()) {
         let v: Vec<f64> = recs.iter().map(|r| ms(r, st)).collect();
         stage.insert((*st).into(), json!({"mean": mean(&v), "p95": p95(&v)}));
     }
@@ -473,7 +517,19 @@ fn summary(s: &State, wall: f64, cpu: (f64, f64), dec: &MppDecoder, end: End) ->
     let card_ms: f64 = recs.iter().map(|r| ms(r, "card")).sum();
     let stats = dec.stats();
     let o = s.opts;
-    json!({
+    let passes = rp.iter().sum::<f64>() + fp.iter().sum::<f64>();
+    let lat = &s.latency;
+    let realtime = (o.realtime && !o.live).then(|| {
+        json!({
+            "frames_due": recs.len() as u64 + s.skipped, "frames_processed": recs.len(),
+            "frames_skipped": s.skipped,
+            "latency_ms": {
+                "mean": (!lat.is_empty()).then(|| round_to(lat.iter().sum::<f64>() / lat.len() as f64, 2)),
+                "p95": p95(lat), "max": lat.iter().copied().reduce(f64::max).map(|m| round_to(m, 2)),
+            },
+        })
+    });
+    let mut sum = json!({
         "source": if o.live { Some("live".to_string()) } else { o.input.file_name().map(|f| f.to_string_lossy().into_owned()) },
         "live": o.live, "end": format!("{end:?}").to_lowercase(),
         "mode": o.mode_name, "startup": o.startup_name, "cap": o.config.cap,
@@ -499,7 +555,18 @@ fn summary(s: &State, wall: f64, cpu: (f64, f64), dec: &MppDecoder, end: End) ->
                     "errinfo": stats.errinfo, "discarded": stats.discarded, "info_changes": stats.info_changes,
                     "frames_shown": s.shown},
         "backends": {"region": s.region.report(), "full": s.full.map(Pool::report)},
-    })
+    });
+    sum["backend"] = o.backend_name().into();
+    sum["skip_secs"] = o.skip_secs.into();
+    sum["start_au"] = s.start_au.into();
+    sum["realtime"] = realtime.into();
+    sum["passes_per_s"] = round_to(passes / wall, 2).into();
+    // The context threads' CPU over this frame's passes (blit, run, and on
+    // rknn2 the head's decode): part of `cpu_process_ms`, which counts every
+    // thread.
+    let pass_cpu: Vec<f64> = recs.iter().map(|r| num(r, "pass_cpu_ms")).collect();
+    sum["pass_cpu_ms_per_frame"] = json!({"mean": mean(&pass_cpu), "p95": p95(&pass_cpu)});
+    sum
 }
 
 /// One AU into MPP; while MPP is full, its pictures are taken by `take`.
@@ -532,11 +599,26 @@ fn file(s: &mut State, dec: &mut MppDecoder) -> Result<End> {
         "{} holds no H.264 access units",
         o.input.display()
     );
-    for (index, au) in aus.iter().enumerate() {
+    let first = (o.skip_secs * o.src_fps - 1e-6).ceil().max(0.0) as usize;
+    ensure!(
+        first < aus.len(),
+        "--skip-secs {} is picture {first}, past the file's {} access units",
+        o.skip_secs,
+        aus.len()
+    );
+    let (at, params) = seek(&data, &aus, first);
+    s.start_au = at;
+    s.shown = at as u64;
+    for (index, au) in aus.iter().enumerate().skip(at) {
         if let Some(end) = s.done() {
             return Ok(end);
         }
-        put(dec, &data[au.clone()], index as i64, &mut |d| s.drain(d))?;
+        let bytes = if index == at && !params.is_empty() {
+            [&params[..], &data[au.clone()]].concat()
+        } else {
+            data[au.clone()].to_vec()
+        };
+        put(dec, &bytes, index as i64, &mut |d| s.drain(d))?;
         s.drain(dec)?;
     }
     let mut finishing = Instant::now();
@@ -682,6 +764,10 @@ pub fn run(o: &Opts) -> Result<()> {
     let started = Instant::now();
     let cpu0 = cpu_seconds();
     let mut s = State {
+        origin: None,
+        skipped: 0,
+        latency: Vec::new(),
+        start_au: 0,
         opts: o,
         rga: hw.rga,
         heap: DmaHeap::open(&hw.heap)?,
@@ -690,7 +776,7 @@ pub fn run(o: &Opts) -> Result<()> {
         pipeline: None,
         shown: 0,
         k: 0,
-        next_t: 0.0,
+        next_t: o.skip_secs,
         started,
         last: started,
         cpu_mark: cpu0,
@@ -717,6 +803,7 @@ pub fn run(o: &Opts) -> Result<()> {
         )?;
     }
     println!("{}", serde_json::to_string_pretty(&sum)?);
+    eprintln!("{}", result_line(&sum));
     ensure!(
         end != End::Stall,
         "watchdog: no input for {:?}; the stream stalled",
@@ -725,8 +812,77 @@ pub fn run(o: &Opts) -> Result<()> {
     Ok(())
 }
 
+/// The summary as one `result key=value ...` line, for scripts without a
+/// JSON reader: the figures as numbers, and the ones a shell totals again
+/// as integers (`*100` hundredths, `_ms` whole ms).
+fn result_line(sum: &Value) -> String {
+    let f = |v: &Value| v.as_f64().unwrap_or(-1.0);
+    let rt = &sum["realtime"];
+    let pairs = [
+        ("frames_due", f(&rt["frames_due"])),
+        ("frames_processed", f(&sum["frames_processed"])),
+        ("frames_skipped", f(&rt["frames_skipped"])),
+        ("regions_per_frame", f(&sum["regions_per_frame_mean"])),
+        ("passes_per_frame", f(&sum["passes_per_frame"])),
+        ("passes_per_s", f(&sum["passes_per_s"])),
+        ("latency_mean_ms", f(&rt["latency_ms"]["mean"])),
+        ("latency_p95_ms", f(&rt["latency_ms"]["p95"])),
+        ("latency_max_ms", f(&rt["latency_ms"]["max"])),
+        ("cores_busy", f(&sum["cpu_cores_busy"])),
+        ("wall_s", f(&sum["wall_s"])),
+    ];
+    let mut line = format!(
+        "result backend={} mode={} end={}",
+        sum["backend"].as_str().unwrap_or("-"),
+        sum["mode"].as_str().unwrap_or("-"),
+        sum["end"].as_str().unwrap_or("-")
+    );
+    for (k, v) in pairs {
+        line.push_str(&format!(" {k}={v}"));
+    }
+    let int = |v: f64| if v < 0.0 { -1 } else { v.round() as i64 };
+    for (k, v) in [
+        ("rpf100", f(&sum["regions_per_frame_mean"]) * 100.0),
+        ("pps100", f(&sum["passes_per_s"]) * 100.0),
+        ("cores100", f(&sum["cpu_cores_busy"]) * 100.0),
+        ("skipped_n", f(&rt["frames_skipped"])),
+        ("due_n", f(&rt["frames_due"])),
+        ("lat_p95_ms", f(&rt["latency_ms"]["p95"])),
+        ("lat_max_ms", f(&rt["latency_ms"]["max"])),
+    ] {
+        line.push_str(&format!(" {k}={}", int(v)));
+    }
+    line
+}
+
 fn tmp(p: &Path) -> std::path::PathBuf {
     let mut s = p.as_os_str().to_owned();
     s.push(".tmp");
     s.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sample_is_due_on_the_timeline_from_the_first_and_skipped_once_the_next_is_due() {
+        let start = Instant::now();
+        let ms = |v: u64| Duration::from_millis(v);
+        let mut origin = None;
+        // 30 s into the file at 5 fps: the first sample starts the clock.
+        assert_eq!(due_at(&mut origin, start, 30.0, 30.2, 30.0), Some(start));
+        // The next, reached early, is due 200 ms on.
+        assert_eq!(
+            due_at(&mut origin, start + ms(50), 30.2, 30.4, 30.0),
+            Some(start + ms(200))
+        );
+        // Reached late but before the one after it: processed late.
+        assert_eq!(
+            due_at(&mut origin, start + ms(550), 30.4, 30.6, 30.0),
+            Some(start + ms(400))
+        );
+        // Reached once the one after it is due: skipped.
+        assert_eq!(due_at(&mut origin, start + ms(800), 30.6, 30.8, 30.0), None);
+    }
 }

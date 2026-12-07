@@ -101,9 +101,77 @@ pub fn split(data: &[u8]) -> Vec<std::ops::Range<usize>> {
     aus
 }
 
+/// The NAL units of an AU: each one's type and its bytes from its 3-byte
+/// start code (a 4-byte code's leading zero is left with the NAL before).
+fn nals(au: &[u8]) -> Vec<(u8, std::ops::Range<usize>)> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 < au.len() {
+        if au[i..i + 3] == [0, 0, 1] {
+            starts.push(i);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    starts
+        .iter()
+        .enumerate()
+        .map(|(k, &at)| {
+            let end = starts.get(k + 1).map_or(au.len(), |&n| n);
+            (au[at + 3] & 0x1f, at..end)
+        })
+        .collect()
+}
+
+/// `--skip-secs`: where feeding starts for a run whose first picture is
+/// `first` (display order, one picture per AU): the last AU at or before it
+/// that holds an IDR slice, whose display index is its AU index (an IDR
+/// ends every earlier picture's reordering). Returns that AU's index and
+/// the stream's last SPS and PPS before it, as Annex-B bytes to feed in
+/// front of it when the AU carries none of its own; `(0, [])` without such
+/// an IDR.
+pub fn seek(data: &[u8], aus: &[std::ops::Range<usize>], first: usize) -> (usize, Vec<u8>) {
+    let idr = |au: &std::ops::Range<usize>| nals(&data[au.clone()]).iter().any(|n| n.0 == 5);
+    let Some(at) = (1..aus.len().min(first + 1)).rev().find(|&k| idr(&aus[k])) else {
+        return (0, Vec::new());
+    };
+    if nals(&data[aus[at].clone()]).iter().any(|n| n.0 == 7) {
+        return (at, Vec::new());
+    }
+    let (mut sps, mut pps) = (None, None);
+    for au in &aus[..at] {
+        for (ty, r) in nals(&data[au.clone()]) {
+            let bytes = data[au.start + r.start..au.start + r.end].to_vec();
+            match ty {
+                7 => sps = Some(bytes),
+                8 => pps = Some(bytes),
+                _ => {}
+            }
+        }
+    }
+    (at, sps.into_iter().chain(pps).flatten().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_seek_starts_at_the_last_idr_with_the_parameter_sets_before_it() {
+        // AU 0: SPS, PPS, IDR | AU 1: slice | AU 2: IDR alone | AU 3: slice
+        let mut data = vec![0, 0, 0, 1, 7, 1, 0, 0, 1, 8, 2, 0, 0, 1, 5, 0x88];
+        data.extend_from_slice(&[0, 0, 1, 1, 0x9a]);
+        data.extend_from_slice(&[0, 0, 1, 5, 0x88, 3]);
+        data.extend_from_slice(&[0, 0, 1, 1, 0x9a, 4]);
+        let aus = split(&data);
+        assert_eq!(aus.len(), 4);
+        assert_eq!(seek(&data, &aus, 0), (0, vec![]));
+        assert_eq!(seek(&data, &aus, 1), (0, vec![]));
+        let params = vec![0, 0, 1, 7, 1, 0, 0, 1, 8, 2];
+        assert_eq!(seek(&data, &aus, 2), (2, params.clone()));
+        assert_eq!(seek(&data, &aus, 99), (2, params));
+    }
 
     // AUD, SPS, PPS, IDR slice (first_mb 0) | slice (first_mb 0) | SEI, slice
     const STREAM: [u8; 37] = [

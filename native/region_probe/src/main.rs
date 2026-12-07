@@ -1,7 +1,8 @@
 //! `region-probe`: the prototype's Frigate-style region pipeline on the
-//! RK3576 with the RK1820 card, every pixel stage on hardware — MPP decode,
-//! RGA motion and crop blits, the card's contexts — and the logic ported
-//! from `regionpipe/` (see `BOARD.md` beside the binary).
+//! RK3576, every pixel stage on hardware — MPP decode, RGA motion and crop
+//! blits, the NPU contexts (the RK1820 card's, `--backend rknn3`, or the
+//! RK3576's own, `--backend rknn2`) — and the logic ported from
+//! `regionpipe/` (see `BOARD.md` beside the binary).
 
 // `cairn_rockchip`'s MPP binding and dma-heap buffers, compiled from its
 // sources so the two cannot drift; they report through `cairn_detect::note!`,
@@ -33,6 +34,7 @@ mod motion;
 mod pipeline;
 mod regions;
 mod rga;
+mod rknn2;
 mod rknn3;
 mod run;
 mod selftest;
@@ -48,17 +50,30 @@ use rknn3::InputMode;
 use startup::Startup;
 
 const USAGE: &str = "usage: region-probe ANNEXB.h264|-|FIFO --model REGION.rknn [--full-model FULL.rknn]
+  [--backend rknn3|rknn2]
   [--model-kind auto|yolo-pp|rfdetr] [--duration SECS] [--stall-secs 10] [--tee COPY.h264] [--status-secs 30]
   [--mode frigate|hybrid|fullframe] [--startup full|tiles|none] [--cap 12] [--fps 5] [--src-fps 30]
-  [--pace max|realtime] [--max-frames N] [--labels person,car,cat,dog] [--min-score 0.5]
+  [--pace max|realtime] [--skip-secs S] [--max-frames N] [--labels person,car,cat,dog] [--min-score 0.5]
   [--threshold 0.7]
-  [--contexts 8 | --masks 0x01,0x02,...] [--full-masks 0x40,0x80] [--input-mem auto|mem-fd|from-fd|copy]
-  [--ctx-init serial|parallel] [--rga-lock on|off] [--watchdog 20]
-  [--rknn3-lib PATH] [--heap /dev/dma_heap/system] [--cold-motion] [--out FRAMES.jsonl] [--quiet]
+  rknn3: [--contexts 8 | --masks 0x01,0x02,...] [--full-masks 0x40,0x80] [--rknn3-lib PATH]
+  rknn2: [--contexts 4] [--full-contexts 2] [--rknn-lib PATH]
+  [--input-mem auto|mem-fd|from-fd|copy] [--ctx-init serial|parallel] [--rga-lock on|off] [--watchdog 20]
+  [--heap /dev/dma_heap/system] [--cold-motion] [--out FRAMES.jsonl] [--quiet]
 or: region-probe ANNEXB.h264 --selftest --model REGION.rknn [--full-model FULL.rknn] [--frames 60] [--passes 16] ...
-Each .rknn needs its .weight beside it. `-` or a FIFO is a live stream: paced by arrival, not --src-fps.";
+rknn3: each .rknn needs its .weight beside it. rknn2: librknnrt .rknn files with the nine-output int8 YOLO head.
+`-` or a FIFO is a live stream: paced by arrival, not --src-fps.";
+
+/// `--backend`: which NPU runs the passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// The RK1820 card through librknn3_api.
+    Rknn3,
+    /// The RK3576's own NPU through librknnrt.
+    Rknn2,
+}
 
 pub struct Opts {
+    pub backend: Backend,
     pub input: PathBuf,
     pub model: PathBuf,
     pub full_model: Option<PathBuf>,
@@ -73,6 +88,9 @@ pub struct Opts {
     pub full_masks: Vec<u32>,
     pub input_mem: InputMode,
     pub rknn3_lib: Option<OsString>,
+    pub rknn_lib: Option<OsString>,
+    /// `--skip-secs`: where in a file the run starts.
+    pub skip_secs: f64,
     pub heap: PathBuf,
     pub serial_init: bool,
     pub rga_lock: bool,
@@ -90,6 +108,15 @@ pub struct Opts {
     pub selftest: bool,
     pub selftest_frames: usize,
     pub selftest_passes: usize,
+}
+
+impl Opts {
+    pub fn backend_name(&self) -> &'static str {
+        match self.backend {
+            Backend::Rknn3 => "rknn3",
+            Backend::Rknn2 => "rknn2",
+        }
+    }
 }
 
 fn masks(v: &str) -> Result<Vec<u32>, String> {
@@ -118,6 +145,7 @@ fn labels(v: &str) -> Result<Vec<i32>, String> {
 
 fn parse(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
+        backend: Backend::Rknn3,
         input: PathBuf::new(),
         model: PathBuf::new(),
         full_model: None,
@@ -132,6 +160,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         full_masks: vec![0x40, 0x80],
         input_mem: InputMode::Auto,
         rknn3_lib: None,
+        rknn_lib: None,
+        skip_secs: 0.0,
         heap: board::dma::SYSTEM_HEAP.into(),
         serial_init: true,
         rga_lock: false,
@@ -149,7 +179,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         tee: None,
         status: std::time::Duration::from_secs(30),
     };
-    let mut explicit_masks = false;
+    let (mut contexts, mut full_contexts) = (None::<usize>, None::<usize>);
+    let (mut explicit_masks, mut explicit_full_masks, mut explicit_kind) = (false, false, false);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -201,22 +232,31 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 let v = value()?;
                 o.model_kind =
                     rknn3::ModelKind::parse(v).ok_or_else(|| format!("--model-kind {v:?}"))?;
+                explicit_kind = o.model_kind.is_some();
             }
+            "--backend" => {
+                o.backend = match value()?.as_str() {
+                    "rknn3" => Backend::Rknn3,
+                    "rknn2" => Backend::Rknn2,
+                    v => return Err(format!("--backend {v:?} (rknn3 or rknn2)")),
+                }
+            }
+            "--skip-secs" => o.skip_secs = num(value()?)?,
+            "--full-contexts" => full_contexts = Some(num(value()?)? as usize),
+            "--rknn-lib" => o.rknn_lib = Some(value()?.into()),
             "--duration" => o.duration = Some(num(value()?)?),
             "--stall-secs" => o.stall = std::time::Duration::from_secs_f64(num(value()?)?),
             "--status-secs" => o.status = std::time::Duration::from_secs_f64(num(value()?)?),
             "--tee" => o.tee = Some(value()?.into()),
-            "--contexts" if !explicit_masks => {
-                o.masks = (0..num(value()?)? as u32).map(|i| 1 << (i % 8)).collect()
-            }
-            "--contexts" => {
-                value()?;
-            }
+            "--contexts" => contexts = Some(num(value()?)? as usize),
             "--masks" => {
                 o.masks = masks(value()?)?;
                 explicit_masks = true;
             }
-            "--full-masks" => o.full_masks = masks(value()?)?,
+            "--full-masks" => {
+                o.full_masks = masks(value()?)?;
+                explicit_full_masks = true;
+            }
             "--input-mem" => {
                 let v = value()?;
                 o.input_mem = InputMode::parse(v).ok_or_else(|| format!("--input-mem {v:?}"))?;
@@ -254,6 +294,31 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         o.live = o.input.as_os_str() == "-"
             || std::fs::metadata(&o.input).is_ok_and(|m| m.file_type().is_fifo());
     }
+    match o.backend {
+        // As before: `--masks` wins over `--contexts` in either order.
+        Backend::Rknn3 => {
+            if full_contexts.is_some() || o.rknn_lib.is_some() {
+                return Err("--full-contexts and --rknn-lib are --backend rknn2's".into());
+            }
+            if let (Some(k), false) = (contexts, explicit_masks) {
+                o.masks = (0..k as u32).map(|i| 1 << (i % 8)).collect();
+            }
+        }
+        // The runtime picks a core per run; a mask only counts a context.
+        Backend::Rknn2 => {
+            if explicit_masks || explicit_full_masks || o.rknn3_lib.is_some() || explicit_kind {
+                return Err(
+                    "--masks, --full-masks, --rknn3-lib and --model-kind are --backend rknn3's"
+                        .into(),
+                );
+            }
+            o.masks = vec![0; contexts.unwrap_or(4)];
+            o.full_masks = vec![0; full_contexts.unwrap_or(2)];
+        }
+    }
+    if !(o.skip_secs >= 0.0 && o.skip_secs.is_finite()) || (o.live && o.skip_secs > 0.0) {
+        return Err("--skip-secs is a number of seconds into a file (not a live stream)".into());
+    }
     if o.input.as_os_str().is_empty() || o.model.as_os_str().is_empty() {
         return Err("an Annex-B file and --model are required".into());
     }
@@ -263,15 +328,18 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
-/// The card runtime and RGA, loaded once; librga's version line is read
+/// The NPU runtime and RGA, loaded once; librga's version line is read
 /// here, before any blit thread starts (its text is process-global).
 fn hw(o: &Opts) -> anyhow::Result<card::Hw> {
-    let lib = rknn3::load(o.rknn3_lib.as_deref())?;
+    let runtime = match o.backend {
+        Backend::Rknn3 => card::Runtime::Rknn3(rknn3::load(o.rknn3_lib.as_deref())?),
+        Backend::Rknn2 => card::Runtime::Rknn2(rknn2::load(o.rknn_lib.as_deref())?),
+    };
     let rga = rga::Rga::open()?;
     rga::set_lock(o.rga_lock);
     eprintln!("librga: {}", rga.version());
     Ok(card::Hw {
-        lib,
+        runtime,
         rga,
         heap: o.heap.clone(),
         input: o.input_mem,
@@ -306,4 +374,62 @@ fn main() -> ExitCode {
         eprintln!("error: {err:#}");
         ExitCode::FAILURE
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(args: &str) -> Result<Opts, String> {
+        let args: Vec<String> = args.split_whitespace().map(String::from).collect();
+        parse(&args)
+    }
+
+    #[test]
+    fn rknn3_stays_the_default_with_its_masks() {
+        let o = opts("in.h264 --model m.rknn").unwrap();
+        assert_eq!(o.backend, Backend::Rknn3);
+        assert_eq!(o.masks, (0..8).map(|i| 1 << i).collect::<Vec<u32>>());
+        assert_eq!(o.full_masks, [0x40, 0x80]);
+        let o = opts("in.h264 --model m.rknn --contexts 3").unwrap();
+        assert_eq!(o.masks, [1, 2, 4]);
+        // `--masks` wins in either order, as before.
+        for a in ["--contexts 3 --masks 0x10", "--masks 0x10 --contexts 3"] {
+            assert_eq!(
+                opts(&format!("in.h264 --model m.rknn {a}")).unwrap().masks,
+                [0x10]
+            );
+        }
+        assert!(opts("in.h264 --model m.rknn --full-contexts 2").is_err());
+        assert!(opts("in.h264 --model m.rknn --rknn-lib x.so").is_err());
+    }
+
+    #[test]
+    fn rknn2_counts_contexts_and_refuses_the_cards_flags() {
+        let o = opts("in.h264 --model r.rknn --backend rknn2 --full-model f.rknn").unwrap();
+        assert_eq!(
+            (o.backend, o.masks.len(), o.full_masks.len()),
+            (Backend::Rknn2, 4, 2)
+        );
+        let o = opts(
+            "in.h264 --backend rknn2 --model r.rknn --contexts 6 --full-contexts 3 \
+             --rknn-lib /a/librknnrt.so --skip-secs 12.5 --pace realtime",
+        )
+        .unwrap();
+        assert_eq!((o.masks, o.full_masks), (vec![0; 6], vec![0; 3]));
+        assert_eq!(o.rknn_lib, Some("/a/librknnrt.so".into()));
+        assert_eq!((o.skip_secs, o.realtime), (12.5, true));
+        for bad in [
+            "--masks 0x1",
+            "--full-masks 0x1",
+            "--rknn3-lib x",
+            "--model-kind rfdetr",
+        ] {
+            let err = opts(&format!("in.h264 --model r.rknn --backend rknn2 {bad}")).err();
+            assert!(err.is_some_and(|e| e.contains("rknn3's")), "{bad}");
+        }
+        assert!(opts("in.h264 --model r.rknn --backend rknn4").is_err());
+        assert!(opts("in.h264 --model r.rknn --skip-secs -1").is_err());
+        assert!(opts("- --model r.rknn --skip-secs 5").is_err());
+    }
 }

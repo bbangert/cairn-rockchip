@@ -13,9 +13,10 @@ use serde_json::{json, Value};
 use crate::annexb::split as split_aus;
 use crate::board::dma::DmaHeap;
 use crate::board::mpp::{Frame, MppDecoder, Put};
-use crate::card::{collect, letterbox_crop, region_crop, Crop, Hw, Job, Pool};
+use crate::card::{collect, letterbox_crop, region_crop, Crop, Hw, Job, Pool, Runtime};
 use crate::geometry::{round_to, Row};
 use crate::rga::{Picture, Rect, Rga, RGB888};
+use crate::rknn2::Npu;
 use crate::rknn3::{Card, InputMode};
 use crate::run::{picture, MotionBlit};
 use crate::Opts;
@@ -153,7 +154,10 @@ fn one_context(
     mode: InputMode,
 ) -> Result<((Vec<Row>, f64), String)> {
     let echo = |at: &str| println!("  ctx 0 (0x01): {at}");
-    let mut card = Card::open(hw.lib, model, 0x01, hw.kind, hw.min_score, &echo)?;
+    let Runtime::Rknn3(lib) = &hw.runtime else {
+        bail!("not the card's runtime");
+    };
+    let mut card = Card::open(*lib, model, 0x01, hw.kind, hw.min_score, &echo)?;
     let (w, h) = (f64::from(p.width), f64::from(p.height));
     let crop = region_crop(centre(p, card.side), w, h, card.side).0;
     let info = card.info();
@@ -176,6 +180,54 @@ fn one_context(
     let detail = format!(
         "{} bound; first run {first_ms} ms, then {per} ms/run; {}; {info}",
         bound.name(),
+        rows_text(&rows)
+    );
+    Ok(((rows, per), detail))
+}
+
+/// [`one_context`] on the RK3576's NPU: one context, `mode`'s input, the
+/// crop blitted in, six runs that must agree, the run and the decode timed
+/// apart.
+fn one_npu(
+    hw: &Hw,
+    heap: &DmaHeap,
+    model: &Path,
+    p: &Picture,
+    mode: InputMode,
+) -> Result<((Vec<Row>, f64), String)> {
+    let Runtime::Rknn2(lib) = &hw.runtime else {
+        bail!("not librknnrt");
+    };
+    let echo = |_: usize, at: &str| println!("  ctx 0: {at}");
+    let mut npus = Npu::open_all(lib, model, 1, hw.min_score, &echo)?;
+    let mut npu = npus.pop().context("no context")?;
+    let (w, h) = (f64::from(p.width), f64::from(p.height));
+    let crop = region_crop(centre(p, npu.side), w, h, npu.side).0;
+    let info = npu.info();
+    let (bound, _) = npu.bind(&hw.rga, heap, mode, &|at| echo(0, at))?;
+    let target = npu.target.as_ref().context("no input target")?;
+    hw.rga.fill(target, full(npu.side), 0)?;
+    hw.rga
+        .scale(heap, &mut None, p, crop.src, target, crop.dst)?;
+    let first = Instant::now();
+    let rows = npu.run()?.rows;
+    let first_ms = per_ms(first, 1);
+    let (mut run_ms, mut decode_ms) = (0.0, 0.0);
+    let t = Instant::now();
+    for _ in 0..5 {
+        let ran = npu.run()?;
+        ensure!(
+            ran.rows == rows,
+            "the same input gave other rows on a later run"
+        );
+        (run_ms, decode_ms) = (run_ms + ran.run_ms / 5.0, decode_ms + ran.decode_ms / 5.0);
+    }
+    let per = per_ms(t, 5);
+    let detail = format!(
+        "{} bound; first run {first_ms} ms, then {per} ms/run ({} ms NPU, {} ms decode); {}; {info}",
+        bound.name(),
+        round_to(run_ms, 3),
+        round_to(decode_ms, 3),
         rows_text(&rows)
     );
     Ok(((rows, per), detail))
@@ -231,7 +283,12 @@ pub fn selftest(o: &Opts) -> Result<bool> {
     let mut failed = 0;
     let hw = step(&mut failed, "libraries", || {
         let hw = crate::hw(o)?;
-        Ok((hw, "librknn3_api and librga loaded".into()))
+        let npu = match hw.runtime {
+            Runtime::Rknn3(_) => "librknn3_api",
+            Runtime::Rknn2(_) => "librknnrt",
+        };
+        let detail = format!("{} ({npu}) and librga loaded", hw.runtime.name());
+        Ok((hw, detail))
     });
     let heap = step(&mut failed, "dma-heap", || {
         Ok((DmaHeap::open(&o.heap)?, o.heap.display().to_string()))
@@ -277,44 +334,66 @@ pub fn selftest(o: &Opts) -> Result<bool> {
     step(&mut failed, "rga letterbox blit 640", || {
         Ok(((), blit_rgb(&rga, &heap, &p, lb, 640)?))
     });
+    let rknn2 = matches!(hw.runtime, Runtime::Rknn2(_));
     // Copy first: the other bindings' rows are checked against its.
     let (mut reference, mut one_ms) = (None::<Vec<Row>>, None);
     for mode in [InputMode::Copy, InputMode::FromFd, InputMode::MemFd] {
-        let got = step(
-            &mut failed,
-            &format!("card context 0x01, input {}", mode.name()),
-            || {
-                let ((rows, per), detail) = one_context(&hw, &heap, &o.model, &p, mode)?;
-                let same = reference.as_ref().map(|r| *r == rows);
-                Ok((
-                    (rows, per),
-                    format!("rows identical to copy's: {same:?}; {detail}"),
-                ))
-            },
-        );
+        let name = if rknn2 {
+            format!("npu context, input {}", mode.name())
+        } else {
+            format!("card context 0x01, input {}", mode.name())
+        };
+        let got = step(&mut failed, &name, || {
+            let ((rows, per), detail) = if rknn2 {
+                one_npu(&hw, &heap, &o.model, &p, mode)?
+            } else {
+                one_context(&hw, &heap, &o.model, &p, mode)?
+            };
+            let same = reference.as_ref().map(|r| *r == rows);
+            Ok((
+                (rows, per),
+                format!("rows identical to copy's: {same:?}; {detail}"),
+            ))
+        });
         if let Some((rows, per)) = got {
             reference.get_or_insert(rows);
             one_ms.get_or_insert(per);
         }
     }
-    // The contexts in parallel, one cause at a time against the arrangement
-    // closest to the prototype's (contexts made one by one, one RGA call at
-    // a time, the input copied).
+    // The contexts in parallel. The card: one cause at a time against the
+    // arrangement closest to the prototype's (contexts made one by one, one
+    // RGA call at a time, the input copied). The NPU: its duplicated
+    // contexts under each input binding, with the flags' RGA lock.
     let n = o.selftest_passes;
     let k = o.masks.len();
-    let matrix = [
-        (true, true, InputMode::Copy),
-        (true, true, InputMode::MemFd),
-        (true, false, InputMode::Copy),
-        (false, true, InputMode::Copy),
-    ];
+    let matrix: Vec<(bool, bool, InputMode)> = if rknn2 {
+        [InputMode::Copy, InputMode::MemFd, InputMode::FromFd]
+            .into_iter()
+            .map(|m| (true, o.rga_lock, m))
+            .collect()
+    } else {
+        vec![
+            (true, true, InputMode::Copy),
+            (true, true, InputMode::MemFd),
+            (true, false, InputMode::Copy),
+            (false, true, InputMode::Copy),
+        ]
+    };
     for (serial, rga_lock, input) in matrix {
-        let name = format!(
-            "card {k} contexts in parallel [ctx-init {}, rga-lock {}, input {}]",
-            if serial { "serial" } else { "parallel" },
-            if rga_lock { "on" } else { "off" },
-            input.name()
-        );
+        let name = if rknn2 {
+            format!(
+                "npu {k} contexts in parallel [rga-lock {}, input {}]",
+                if rga_lock { "on" } else { "off" },
+                input.name()
+            )
+        } else {
+            format!(
+                "card {k} contexts in parallel [ctx-init {}, rga-lock {}, input {}]",
+                if serial { "serial" } else { "parallel" },
+                if rga_lock { "on" } else { "off" },
+                input.name()
+            )
+        };
         crate::rga::set_lock(rga_lock);
         let cfg = Hw {
             serial_init: serial,
@@ -328,21 +407,36 @@ pub fn selftest(o: &Opts) -> Result<bool> {
             let (rows, secs) = parallel(&p, &[(&pool, crop, jobs)])?;
             let rate = jobs as f64 / secs;
             let same = rows[0].iter().all(|r| *r == rows[0][0]);
+            let as_one = reference.as_ref().map(|r| *r == rows[0][0]);
             let x = one_ms.map(|m| round_to(rate * m / 1e3, 2));
             let detail = format!(
-                "{jobs} passes in {:.0} ms = {rate:.1} passes/s (x{x:?} of one context); identical rows: {same}; {}",
+                "{jobs} passes in {:.0} ms = {rate:.1} passes/s (x{x:?} of one context); identical rows: {same}; same as one context's: {as_one:?}; {}; {}",
                 secs * 1e3,
+                rows_text(&rows[0][0]),
                 pool.report()
+            );
+            // The NPU's duplicates must agree (the bare-runtime sweep saw
+            // hashes differ between contexts and did not find out why).
+            ensure!(
+                same || !rknn2,
+                "the contexts disagree on one input: {detail}"
             );
             Ok(((), detail))
         });
     }
     crate::rga::set_lock(o.rga_lock);
     if let Some(model) = &o.full_model {
-        let name = format!(
-            "full model on {:#04x?} beside {k} region contexts (the flags' settings)",
-            o.full_masks
-        );
+        let name = if rknn2 {
+            format!(
+                "full model on {} contexts beside {k} region contexts (the flags' settings)",
+                o.full_masks.len()
+            )
+        } else {
+            format!(
+                "full model on {:#04x?} beside {k} region contexts (the flags' settings)",
+                o.full_masks
+            )
+        };
         step(&mut failed, &name, || {
             let region = Pool::open("region", &hw, &o.model, &o.masks, true)?;
             let full = Pool::open(

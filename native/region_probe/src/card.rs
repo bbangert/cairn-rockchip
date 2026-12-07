@@ -1,7 +1,10 @@
-//! A pool of card contexts, one thread each with its own context on its
-//! own core mask, as the prototype's `CardBackend`: jobs come from one shared
-//! queue, so whichever context is free takes the next. A job is one RGA blit
-//! from the decoded picture into the context's input memory, then the pass.
+//! A pool of NPU contexts, one thread each with its own context, as the
+//! prototype's `CardBackend`: jobs come from one shared queue, so whichever
+//! context is free takes the next. A job is one RGA blit from the decoded
+//! picture into the context's input memory, then the pass. The contexts are
+//! the RK1820 card's (`rknn3`, each on its own core mask) or the RK3576's
+//! own NPU (`rknn2`, librknnrt, no core mask), whose passes also decode the
+//! int8 head on the context's thread.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -17,7 +20,8 @@ use crate::board::dma::DmaHeap;
 use crate::geometry::{letterbox_inner, letterbox_scale, round_to, Bx, Row};
 use crate::pipeline::Mapping;
 use crate::rga::{Picture, Rect, Rga, Scratch};
-use crate::rknn3::{Card, InputMode, Library, ModelKind};
+use crate::rknn2::Npu;
+use crate::rknn3::{Card, InputMode, ModelKind};
 
 /// What one pass reads: `src` of the picture into `dst` of the input, the
 /// rest of the input `pad` (a `dst` short of the whole input).
@@ -89,12 +93,30 @@ pub fn letterbox_crop(w: f64, h: f64, side: u32) -> (Crop, Mapping) {
     )
 }
 
+/// The NPU runtime a pool's contexts run on.
+#[derive(Clone)]
+pub enum Runtime {
+    /// The RK1820 card's librknn3_api.
+    Rknn3(crate::rknn3::Library),
+    /// The RK3576's own NPU's librknnrt.
+    Rknn2(crate::rknn2::Library),
+}
+
+impl Runtime {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Rknn3(_) => "rknn3",
+            Self::Rknn2(_) => "rknn2",
+        }
+    }
+}
+
 /// What every context needs: the libraries, the dma-heap its input buffers
-/// come from, how its input reaches the card, whether contexts are created
+/// come from, how its input reaches the NPU, whether contexts are created
 /// one at a time, and how long a pool may sit without progress.
 #[derive(Clone)]
 pub struct Hw {
-    pub lib: Library,
+    pub runtime: Runtime,
     pub rga: Rga,
     pub heap: PathBuf,
     pub input: InputMode,
@@ -118,16 +140,40 @@ pub struct Done {
     pub rows: Result<Vec<Row>>,
     pub blit_ms: f64,
     pub run_ms: f64,
+    /// The head's decode on the context thread, where it is timed apart
+    /// from the run (`rknn2`); 0 where the run includes it (`rknn3`).
+    pub decode_ms: f64,
+    /// The context thread's CPU time over the pass.
+    pub cpu_ms: f64,
 }
 
-/// One context behind a pool thread: the card, or a test's fake.
+/// One pass's rows and wall times.
+pub struct Pass {
+    pub rows: Result<Vec<Row>>,
+    pub blit_ms: f64,
+    pub run_ms: f64,
+    /// `None` where the run includes the decode.
+    pub decode_ms: Option<f64>,
+}
+
+/// One context behind a pool thread: the card, the NPU, or a test's fake.
 pub trait Context: Send {
     fn side(&self) -> u32;
     fn mode(&self) -> &'static str;
     fn head(&self) -> &'static str;
-    /// One job: its rows, blit ms and run ms; `step` hears each part before
-    /// it starts.
-    fn pass(&mut self, job: &Job, step: &dyn Fn(&str)) -> (Result<Vec<Row>>, f64, f64);
+    /// One job; `step` hears each part before it starts.
+    fn pass(&mut self, job: &Job, step: &dyn Fn(&str)) -> Pass;
+}
+
+/// The calling thread's CPU time in ms.
+pub fn thread_cpu_ms() -> f64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a live timespec, which the call fills.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    ts.tv_sec as f64 * 1e3 + ts.tv_nsec as f64 / 1e6
 }
 
 /// Opens slot `i`'s context on `mask`, reporting each call to `step`.
@@ -141,6 +187,10 @@ struct Stats {
     passes: u64,
     blit_ms: f64,
     run_ms: f64,
+    /// Summed over the passes that timed it apart.
+    decode_ms: f64,
+    decodes: u64,
+    cpu_ms: f64,
     /// What the context is doing now, or last did.
     at: String,
 }
@@ -223,38 +273,113 @@ impl Context for CardContext {
         self.card.head_name()
     }
 
-    fn pass(&mut self, job: &Job, step: &dyn Fn(&str)) -> (Result<Vec<Row>>, f64, f64) {
-        let full = rect(
-            0.0,
-            0.0,
-            f64::from(self.card.side),
-            f64::from(self.card.side),
-        );
-        let (c, rga) = (job.crop, self.rga);
+    fn pass(&mut self, job: &Job, step: &dyn Fn(&str)) -> Pass {
         step("blit…");
         let started = Instant::now();
-        let padded = self.padded;
-        let (heap, scratch) = (&self.heap, &mut self.scratch);
-        let blit = (|| {
-            let target = self
-                .card
-                .target
-                .as_ref()
-                .ok_or_else(|| anyhow!("no input bound"))?;
-            if c.dst != full && padded.is_none_or(|p| p.dst != c.dst || p.pad != c.pad) {
-                rga.fill(target, full, c.pad)?;
-            }
-            rga.scale(heap, scratch, &job.picture, c.src, target, c.dst)
-                .map(|_| ())
-        })()
-        .context("crop blit");
-        self.padded = (c.dst != full).then_some(c);
+        let blit = blit_into(
+            &self.rga,
+            &self.heap,
+            &mut self.scratch,
+            &mut self.padded,
+            self.card.target.as_ref(),
+            self.card.side,
+            job,
+        );
         let blit_ms = started.elapsed().as_secs_f64() * 1e3;
         step("run…");
         let ran = Instant::now();
         let rows = blit.and_then(|()| self.card.run());
         let rows = rows.map_err(|e| anyhow!("mask {:#04x}: {e:#}", self.card.mask));
-        (rows, blit_ms, ran.elapsed().as_secs_f64() * 1e3)
+        Pass {
+            rows,
+            blit_ms,
+            run_ms: ran.elapsed().as_secs_f64() * 1e3,
+            decode_ms: None,
+        }
+    }
+}
+
+/// One RGA blit of the job's crop into an input of `side`, its pad filled
+/// first unless the last blit left the same pad (`padded`).
+fn blit_into(
+    rga: &Rga,
+    heap: &DmaHeap,
+    scratch: &mut Option<Scratch>,
+    padded: &mut Option<Crop>,
+    target: Option<&crate::rga::Target>,
+    side: u32,
+    job: &Job,
+) -> Result<()> {
+    let full = rect(0.0, 0.0, f64::from(side), f64::from(side));
+    let c = job.crop;
+    let last = *padded;
+    let blit = (|| {
+        let target = target.ok_or_else(|| anyhow!("no input bound"))?;
+        if c.dst != full && last.is_none_or(|p| p.dst != c.dst || p.pad != c.pad) {
+            rga.fill(target, full, c.pad)?;
+        }
+        rga.scale(heap, scratch, &job.picture, c.src, target, c.dst)
+            .map(|_| ())
+    })()
+    .context("crop blit");
+    *padded = (c.dst != full).then_some(c);
+    blit
+}
+
+/// The RK3576's NPU behind [`Context`]: one RGA blit into its bound input,
+/// the run, then the int8 head decoded here, on the context's thread.
+struct NpuContext {
+    npu: Npu,
+    slot: usize,
+    rga: Rga,
+    heap: DmaHeap,
+    scratch: Option<Scratch>,
+    mode: &'static str,
+    padded: Option<Crop>,
+}
+
+impl Context for NpuContext {
+    fn side(&self) -> u32 {
+        self.npu.side
+    }
+
+    fn mode(&self) -> &'static str {
+        self.mode
+    }
+
+    fn head(&self) -> &'static str {
+        self.npu.head_name()
+    }
+
+    fn pass(&mut self, job: &Job, step: &dyn Fn(&str)) -> Pass {
+        step("blit…");
+        let started = Instant::now();
+        let blit = blit_into(
+            &self.rga,
+            &self.heap,
+            &mut self.scratch,
+            &mut self.padded,
+            self.npu.target.as_ref(),
+            self.npu.side,
+            job,
+        );
+        let blit_ms = started.elapsed().as_secs_f64() * 1e3;
+        step("run…");
+        let ran = blit.and_then(|()| self.npu.run());
+        match ran {
+            Ok(r) => Pass {
+                rows: Ok(r.rows),
+                blit_ms,
+                run_ms: r.run_ms,
+                decode_ms: Some(r.decode_ms),
+            },
+            Err(e) => Pass {
+                rows: Err(anyhow!("context {}: {e:#}", self.slot)),
+                blit_ms,
+                run_ms: 0.0,
+                decode_ms: None,
+            },
+        }
     }
 }
 
@@ -275,35 +400,83 @@ fn work(
         let Ok(job) = job else { return };
         let first = lock(shared).stats[slot].passes == 0;
         let step = |at: &str| lock(shared).step(slot, &format!("job {}: {at}", job.index), first);
-        let (rows, blit_ms, run_ms) = ctx.pass(&job, &step);
+        let cpu = thread_cpu_ms();
+        let pass = ctx.pass(&job, &step);
+        let cpu_ms = thread_cpu_ms() - cpu;
         {
             let mut s = lock(shared);
-            s.stats[slot].passes += 1;
-            s.stats[slot].blit_ms += blit_ms;
-            s.stats[slot].run_ms += run_ms;
+            let st = &mut s.stats[slot];
+            st.passes += 1;
+            st.blit_ms += pass.blit_ms;
+            st.run_ms += pass.run_ms;
+            st.cpu_ms += cpu_ms;
+            if let Some(d) = pass.decode_ms {
+                st.decode_ms += d;
+                st.decodes += 1;
+            }
             s.step(slot, "idle", first);
         }
         let _ = job.reply.send(Done {
             index: job.index,
-            rows,
-            blit_ms,
-            run_ms,
+            rows: pass.rows,
+            blit_ms: pass.blit_ms,
+            run_ms: pass.run_ms,
+            decode_ms: pass.decode_ms.unwrap_or(0.0),
+            cpu_ms,
         });
     }
 }
 
 impl Pool {
-    /// One card context per mask, each opened, bound and run on its own
-    /// thread.
+    /// One context per mask, each bound and run on its own thread: a card
+    /// context opened there on its mask, or (`rknn2`, the masks only
+    /// counting the contexts) one of the NPU contexts opened here, the
+    /// first loaded and the rest its duplicates.
     pub fn open(name: &str, hw: &Hw, model: &Path, masks: &[u32], echo: bool) -> Result<Self> {
         let (hw, model) = (hw.clone(), model.to_path_buf());
         let watchdog = hw.watchdog;
+        let lib = match &hw.runtime {
+            Runtime::Rknn3(lib) => *lib,
+            Runtime::Rknn2(lib) => {
+                let say = |slot: usize, at: &str| {
+                    if echo {
+                        println!("  {name} ctx {slot}: {at}");
+                    }
+                };
+                let npus = Npu::open_all(lib, &model, masks.len(), hw.min_score, &say)?;
+                let npus: Vec<Option<Npu>> = npus.into_iter().map(Some).collect();
+                let npus = Arc::new(Mutex::new(npus));
+                let opener: Opener = Arc::new(move |slot, _, step: &dyn Fn(&str)| {
+                    let npu = npus
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(slot)
+                        .and_then(Option::take);
+                    let mut npu = npu.ok_or_else(|| anyhow!("no NPU context {slot}"))?;
+                    let heap = DmaHeap::open(&hw.heap)?;
+                    let (bound, failed) = npu.bind(&hw.rga, &heap, hw.input, step)?;
+                    for f in failed {
+                        step(&format!("input binding {f}"));
+                    }
+                    Ok(Box::new(NpuContext {
+                        npu,
+                        slot,
+                        rga: hw.rga,
+                        heap,
+                        scratch: None,
+                        mode: bound.name(),
+                        padded: None,
+                    }) as Box<dyn Context>)
+                });
+                return Self::spawn(name, masks, watchdog, echo, opener);
+            }
+        };
         let opener: Opener = Arc::new(move |_, mask, step: &dyn Fn(&str)| {
             let _serial = hw
                 .serial_init
                 .then(|| INIT.lock().unwrap_or_else(|e| e.into_inner()));
             let heap = DmaHeap::open(&hw.heap)?;
-            let mut card = Card::open(hw.lib, &model, mask, hw.kind, hw.min_score, step)?;
+            let mut card = Card::open(lib, &model, mask, hw.kind, hw.min_score, step)?;
             let (bound, failed) = card.bind(&hw.rga, &heap, hw.input, step)?;
             for f in failed {
                 step(&format!("input binding {f}"));
@@ -450,6 +623,9 @@ impl Pool {
     pub fn report(&self) -> Value {
         let s = lock(&self.shared).stats.clone();
         let per = |total: f64, n: u64| round_to(total / n.max(1) as f64, 2);
+        let sum = |f: &dyn Fn(&Stats) -> f64| s.iter().map(f).sum::<f64>();
+        let passes = s.iter().map(|c| c.passes).sum::<u64>();
+        let decodes = s.iter().map(|c| c.decodes).sum::<u64>();
         json!({
             "side": self.side,
             "contexts": s.iter().map(|c| format!("{:#04x}", c.mask)).collect::<Vec<_>>(),
@@ -457,6 +633,19 @@ impl Pool {
             "passes": s.iter().map(|c| c.passes).collect::<Vec<_>>(),
             "blit_ms_per_pass": s.iter().map(|c| per(c.blit_ms, c.passes)).collect::<Vec<_>>(),
             "run_ms_per_pass": s.iter().map(|c| per(c.run_ms, c.passes)).collect::<Vec<_>>(),
+            "decode_ms_per_pass": s.iter().map(|c| (c.decodes > 0).then(|| per(c.decode_ms, c.decodes))).collect::<Vec<_>>(),
+            "cpu_ms_per_pass": s.iter().map(|c| per(c.cpu_ms, c.passes)).collect::<Vec<_>>(),
+            // Every context's passes together: wall ms of the blit, the run
+            // (rknn2: input sync, rknn_run, output syncs; rknn3: the card's
+            // syncs, run and head) and the head's decode where it is apart
+            // (rknn2, else null), and the context thread's CPU ms.
+            "per_pass": {
+                "passes": passes,
+                "blit_ms": per(sum(&|c| c.blit_ms), passes),
+                "run_ms": per(sum(&|c| c.run_ms), passes),
+                "decode_ms": (decodes > 0).then(|| per(sum(&|c| c.decode_ms), decodes)),
+                "cpu_ms": per(sum(&|c| c.cpu_ms), passes),
+            },
         })
     }
 }
@@ -514,14 +703,15 @@ mod tests {
             "fake"
         }
 
-        fn pass(&mut self, job: &Job, step: &dyn Fn(&str)) -> (Result<Vec<Row>>, f64, f64) {
+        fn pass(&mut self, job: &Job, step: &dyn Fn(&str)) -> Pass {
             step("run…");
             std::thread::sleep(Duration::from_millis(3));
-            (
-                Ok(vec![[1.0, 0.0, job.index as f32, 0.0, 1.0, 1.0]]),
-                0.0,
-                3.0,
-            )
+            Pass {
+                rows: Ok(vec![[1.0, 0.0, job.index as f32, 0.0, 1.0, 1.0]]),
+                blit_ms: 0.0,
+                run_ms: 3.0,
+                decode_ms: Some(1.0),
+            }
         }
     }
 
@@ -565,7 +755,14 @@ mod tests {
         let mut seen: Vec<usize> = got.iter().map(|d| d.index).collect();
         seen.sort_unstable();
         assert_eq!(seen, (0..128).collect::<Vec<_>>());
-        assert_eq!(pool.report()["passes"].as_array().map(|p| p.len()), Some(8));
+        let report = pool.report();
+        assert_eq!(report["passes"].as_array().map(|p| p.len()), Some(8));
+        let per = &report["per_pass"];
+        assert_eq!(
+            (per["passes"].as_u64(), per["run_ms"].as_f64()),
+            (Some(128), Some(3.0))
+        );
+        assert_eq!(per["decode_ms"].as_f64(), Some(1.0));
     }
 
     #[test]
