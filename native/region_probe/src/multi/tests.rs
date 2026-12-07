@@ -113,6 +113,7 @@ fn camera(
                 picture: picture(),
                 crop,
                 reply: reply.clone(),
+                keep: None,
             };
             pool.submit_on(i, job).expect("submits");
         }

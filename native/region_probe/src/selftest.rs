@@ -256,6 +256,7 @@ fn parallel(p: &Picture, work: &[(&Pool, Crop, usize)]) -> Result<(Vec<Vec<Vec<R
                 picture: *p,
                 crop,
                 reply: reply.clone(),
+                keep: None,
             })?;
             index += 1;
         }

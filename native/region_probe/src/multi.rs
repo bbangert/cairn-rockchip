@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -107,6 +107,8 @@ pub fn run(o: &Opts) -> Result<()> {
     let deadline = o.duration.map(|d| started + Duration::from_secs_f64(d));
     let cpu0 = cpu_seconds();
     let stop = AtomicBool::new(false);
+    // The camera that failed first, when, and why: the others then stop.
+    let first: Mutex<Option<(usize, f64, String)>> = Mutex::new(None);
     eprintln!(
         "multi: {n} cameras, phase {}, stagger {} s, region contexts {}, full contexts {}",
         if o.phase_spread { "spread" } else { "same" },
@@ -127,7 +129,7 @@ pub fn run(o: &Opts) -> Result<()> {
                 let clip = &spec.clip;
                 co.out = Some(dir.join(format!("cam{i}.jsonl")));
                 let bytes = Arc::clone(&data[clip]);
-                let (hw, region, full, stop) = (&hw, &region, full.as_ref(), &stop);
+                let (hw, region, full, stop, first) = (&hw, &region, full.as_ref(), &stop, &first);
                 sc.spawn(move || {
                     let begin = started + Duration::from_secs_f64(o.stagger * i as f64);
                     wait_until(begin, stop, deadline);
@@ -137,8 +139,13 @@ pub fn run(o: &Opts) -> Result<()> {
                     let cam = Cam { index: i, stop };
                     let r = run::camera(&co, hw, region, full, deadline, g, cam, &bytes);
                     if let Err(e) = &r {
-                        eprintln!("cam {i}: failed: {e:#}");
-                        stop.store(true, Relaxed);
+                        let at = started.elapsed().as_secs_f64();
+                        eprintln!("cam {i}: failed at {at:.1} s: {e:#}");
+                        let mut f = first.lock().unwrap_or_else(|e| e.into_inner());
+                        if f.is_none() {
+                            *f = Some((i, at, format!("{e:#}")));
+                            stop.store(true, Relaxed);
+                        }
                     }
                     r
                 })
@@ -204,7 +211,13 @@ pub fn run(o: &Opts) -> Result<()> {
     let region_load = pool_load(&region, wall);
     let full_load = full.as_ref().map(|p| pool_load(p, wall));
     let passes = region.passes() + full.as_ref().map_or(0, Pool::passes);
+    let first = first.into_inner().unwrap_or_else(|e| e.into_inner());
+    let first_failure = first.as_ref().map(|(i, at, e)| {
+        json!({"camera": i, "at_s": round_to(*at, 2), "error": e,
+               "others": "stopped at their next sample (end=stopped), or failed on their own after it"})
+    });
     let total = json!({
+        "first_failure": first_failure,
         "cameras": n, "cameras_ok": n - failed.len(), "wall_s": round_to(wall, 2),
         "mode": o.mode_name, "backend": o.backend_name(), "fps": o.fps,
         "pace": if o.realtime { "realtime" } else { "max" },
@@ -225,6 +238,9 @@ pub fn run(o: &Opts) -> Result<()> {
     println!("{text}");
     for l in &lines {
         eprintln!("{l}");
+    }
+    if let Some((i, at, e)) = &first {
+        eprintln!("first failure: cam {i} at {at:.1} s: {e}");
     }
     eprintln!("{}", total_line(&total));
     if !failed.is_empty() {
@@ -284,6 +300,11 @@ fn total_line(t: &Value) -> String {
     ] {
         line.push_str(&format!(" {k}={}", int(v)));
     }
+    let first = &t["first_failure"]["camera"];
+    line.push_str(&format!(
+        " first_failed_cam={}",
+        first.as_i64().unwrap_or(-1)
+    ));
     line
 }
 

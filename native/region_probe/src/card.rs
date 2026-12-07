@@ -135,11 +135,18 @@ pub struct Hw {
     pub min_score: f64,
 }
 
+/// What keeps a job's source picture alive: the decoded frame, shared by
+/// its passes, so it is released only after the last of them has gone,
+/// run or cancelled, whatever the submitter does meanwhile.
+pub type Keep = Arc<dyn std::any::Any + Send + Sync>;
+
 pub struct Job {
     pub index: usize,
     pub picture: Picture,
     pub crop: Crop,
     pub reply: Sender<Done>,
+    /// `None` where the submitter outlives every answer by construction.
+    pub keep: Option<Keep>,
 }
 
 pub struct Done {
@@ -201,6 +208,8 @@ struct Stats {
     decodes: u64,
     cpu_ms: f64,
     wait_ms: f64,
+    /// When the pass running now started.
+    running_since: Option<Instant>,
     /// What the context is doing now, or last did.
     at: String,
 }
@@ -210,7 +219,13 @@ struct Stats {
 struct Shared {
     name: String,
     stats: Vec<Stats>,
+    /// While contexts open: when any opening step last changed.
     moved: Instant,
+    /// Passes submitted and not yet answered or cancelled.
+    outstanding: u64,
+    /// When the pool last had progress while it had work: a pass answered,
+    /// or work arriving at an idle pool.
+    progress: Instant,
     /// Opening steps are printed as they start; passes after the first are not.
     echo: bool,
 }
@@ -446,6 +461,7 @@ fn take(queue: &Queue) -> Option<(Job, Instant)> {
 fn work(mut ctx: Box<dyn Context>, queue: &Queue, shared: &Mutex<Shared>, slot: usize) {
     while let Some((job, queued)) = take(queue) {
         let wait_ms = queued.elapsed().as_secs_f64() * 1e3;
+        lock(shared).stats[slot].running_since = Some(Instant::now());
         let first = lock(shared).stats[slot].passes == 0;
         let step = |at: &str| lock(shared).step(slot, &format!("job {}: {at}", job.index), first);
         let cpu = thread_cpu_ms();
@@ -453,7 +469,10 @@ fn work(mut ctx: Box<dyn Context>, queue: &Queue, shared: &Mutex<Shared>, slot: 
         let cpu_ms = thread_cpu_ms() - cpu;
         {
             let mut s = lock(shared);
+            s.outstanding = s.outstanding.saturating_sub(1);
+            s.progress = Instant::now();
             let st = &mut s.stats[slot];
+            st.running_since = None;
             st.passes += 1;
             st.blit_ms += pass.blit_ms;
             st.run_ms += pass.run_ms;
@@ -465,8 +484,14 @@ fn work(mut ctx: Box<dyn Context>, queue: &Queue, shared: &Mutex<Shared>, slot: 
             }
             s.step(slot, "idle", first);
         }
-        let _ = job.reply.send(Done {
-            index: job.index,
+        // The picture's hold goes before the answer: once a submitter has
+        // every answer, none of its passes holds its frame.
+        let Job {
+            index, reply, keep, ..
+        } = job;
+        drop(keep);
+        let _ = reply.send(Done {
+            index,
             rows: pass.rows,
             blit_ms: pass.blit_ms,
             run_ms: pass.run_ms,
@@ -565,6 +590,8 @@ impl Pool {
             name: name.into(),
             stats,
             moved: Instant::now(),
+            outstanding: 0,
+            progress: Instant::now(),
             echo,
         }));
         let (ready_tx, ready_rx) = channel::<Result<u32>>();
@@ -617,7 +644,7 @@ impl Pool {
             match ready_rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(Ok(side)) => sides.push(side),
                 Ok(Err(e)) => errors.push(format!("{e:#}")),
-                Err(RecvTimeoutError::Timeout) => pool.check()?,
+                Err(RecvTimeoutError::Timeout) => pool.check_open()?,
                 Err(RecvTimeoutError::Disconnected) => {
                     errors.push("a context thread ended without answering".into());
                     break;
@@ -635,20 +662,44 @@ impl Pool {
         Ok(pool)
     }
 
-    /// The watchdog: an error naming each context's step once nothing has
-    /// moved for its time, after which the pool's threads are abandoned.
-    fn check(&self) -> Result<()> {
+    /// The opening watchdog: an error naming each context's step once no
+    /// opening step has moved for its time, after which the pool's threads
+    /// are abandoned.
+    fn check_open(&self) -> Result<()> {
         let s = lock(&self.shared);
         if s.moved.elapsed() < self.watchdog {
             return Ok(());
         }
         self.hung.store(true, Relaxed);
         bail!(
-            "watchdog: {} made no progress for {:?}: {}",
+            "watchdog: {} contexts made no progress opening for {:?}: {}",
             self.name,
             self.watchdog,
             s.where_()
         )
+    }
+
+    /// The running watchdog. A pool is stuck when one pass has run for the
+    /// watchdog's time, or when it has had passes outstanding (queued or
+    /// running) and answered none for that long. An idle pool is never
+    /// stuck, nor is a busy one that keeps answering: a pass queued long
+    /// behind other cameras' is late, not hung.
+    pub fn check(&self) -> Result<()> {
+        let s = lock(&self.shared);
+        let long = s.stats.iter().enumerate().find(|(_, c)| {
+            c.running_since
+                .is_some_and(|t| t.elapsed() >= self.watchdog)
+        });
+        let why = match long {
+            Some((slot, _)) => format!("ctx {slot} has run one pass for {:?}", self.watchdog),
+            None if s.outstanding > 0 && s.progress.elapsed() >= self.watchdog => format!(
+                "{} passes outstanding and none answered for {:?}",
+                s.outstanding, self.watchdog
+            ),
+            None => return Ok(()),
+        };
+        self.hung.store(true, Relaxed);
+        bail!("watchdog: {} is stuck: {why}: {}", self.name, s.where_())
     }
 
     pub fn len(&self) -> usize {
@@ -673,10 +724,32 @@ impl Pool {
         if lanes.closed {
             bail!("{} is closed", self.name);
         }
+        {
+            let mut s = lock(&self.shared);
+            if s.outstanding == 0 {
+                s.progress = Instant::now();
+            }
+            s.outstanding += 1;
+        }
         lanes.push(lane, job);
         drop(lanes);
         self.queue.1.notify_one();
         Ok(())
+    }
+
+    /// Drops `lane`'s queued jobs, unrun (their pictures' holds with them);
+    /// returns how many. A submitter that gives up on its answers calls it.
+    pub fn cancel(&self, lane: usize) -> usize {
+        let dropped = {
+            let mut lanes = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+            lanes.lanes.remove(&lane).unwrap_or_default()
+        };
+        let n = dropped.len();
+        let mut s = lock(&self.shared);
+        s.outstanding = s.outstanding.saturating_sub(n as u64);
+        drop(s);
+        drop(dropped);
+        n
     }
 
     /// Summed over every context's passes: the run's ms, and the whole
@@ -829,6 +902,7 @@ mod tests {
                 picture: picture(),
                 crop: crop(),
                 reply: reply.clone(),
+                keep: None,
             })
             .expect("submits");
         }
@@ -857,6 +931,7 @@ mod tests {
             picture: picture(),
             crop: crop(),
             reply: reply.clone(),
+            keep: None,
         };
         let mut lanes = Lanes::default();
         for i in 0..5 {
@@ -899,6 +974,194 @@ mod tests {
             err.contains("ctx 1 (0x02) at \"rknn3_model_init…\""),
             "{err}"
         );
+    }
+
+    /// A context whose every pass takes `ms`, or (`None`) waits for a word
+    /// on `gate` (and never returns if none comes).
+    struct Slow {
+        ms: Option<u64>,
+        gate: Option<Receiver<()>>,
+    }
+
+    impl Context for Slow {
+        fn side(&self) -> u32 {
+            320
+        }
+
+        fn mode(&self) -> &'static str {
+            "fake"
+        }
+
+        fn head(&self) -> &'static str {
+            "fake"
+        }
+
+        fn pass(&mut self, _: &Job, step: &dyn Fn(&str)) -> Pass {
+            step("run…");
+            match (self.ms, &self.gate) {
+                (Some(ms), _) => std::thread::sleep(Duration::from_millis(ms)),
+                (None, Some(gate)) => {
+                    let _ = gate.recv();
+                }
+                (None, None) => std::thread::park(),
+            }
+            Pass {
+                rows: Ok(Vec::new()),
+                blit_ms: 0.0,
+                run_ms: 1.0,
+                decode_ms: None,
+            }
+        }
+    }
+
+    fn slow_pool(name: &str, contexts: usize, ms: Option<u64>, watchdog: Duration) -> Pool {
+        let open: Opener = Arc::new(move |_, _, _: &dyn Fn(&str)| {
+            Ok(Box::new(Slow { ms, gate: None }) as Box<dyn Context>)
+        });
+        Pool::spawn(name, &vec![0; contexts], watchdog, false, open).expect("opens")
+    }
+
+    fn job(index: usize, reply: &Sender<Done>, keep: Option<Keep>) -> Job {
+        Job {
+            index,
+            picture: picture(),
+            crop: crop(),
+            reply: reply.clone(),
+            keep,
+        }
+    }
+
+    /// Several cameras on a saturated full pool, each waiting longer than
+    /// the watchdog behind the others' passes, while the region pool sits
+    /// idle: neither pool is stuck.
+    #[test]
+    fn an_idle_region_pool_beside_a_saturated_full_pool_is_not_stuck() {
+        let watchdog = Duration::from_millis(300);
+        let region = slow_pool("region", 2, Some(1), watchdog);
+        // 100 ms passes, four cameras of three: a camera's answers come
+        // ~400 ms apart, past `collect`'s 250 ms check and the watchdog.
+        let full = slow_pool("full", 1, Some(100), watchdog);
+        let until = Instant::now() + Duration::from_millis(2000);
+        std::thread::scope(|sc| {
+            for lane in 0..4 {
+                let (region, full) = (&region, &full);
+                sc.spawn(move || {
+                    let mut longest = Duration::ZERO;
+                    while Instant::now() < until {
+                        let (reply, done) = channel();
+                        for index in 0..3 {
+                            full.submit_on(lane, job(index, &reply, None))
+                                .expect("submits");
+                        }
+                        drop(reply);
+                        let asked = Instant::now();
+                        collect(&done, 3, &[region, full]).expect("no watchdog");
+                        longest = longest.max(asked.elapsed());
+                    }
+                    // It did wait past the watchdog's time, and the checks ran.
+                    assert!(longest > watchdog, "lane {lane}: longest wait {longest:?}");
+                });
+            }
+        });
+        assert_eq!(region.passes(), 0);
+    }
+
+    /// Full-frame mode: the region pool is opened and never given a pass.
+    #[test]
+    fn a_region_pool_never_used_is_not_stuck() {
+        let watchdog = Duration::from_millis(300);
+        let region = slow_pool("region", 2, Some(1), watchdog);
+        let full = slow_pool("full", 1, Some(100), watchdog);
+        std::thread::sleep(Duration::from_millis(400));
+        for _ in 0..2 {
+            let (reply, done) = channel();
+            for index in 0..4 {
+                full.submit_on(0, job(index, &reply, None))
+                    .expect("submits");
+            }
+            drop(reply);
+            collect(&done, 4, &[&region, &full]).expect("no watchdog");
+        }
+        assert!(region.check().is_ok() && full.check().is_ok());
+    }
+
+    #[test]
+    fn a_context_that_never_returns_still_trips_the_watchdog() {
+        let watchdog = Duration::from_millis(300);
+        let region = slow_pool("region", 1, Some(1), watchdog);
+        let full = slow_pool("full", 1, None, watchdog);
+        let (reply, done) = channel();
+        full.submit_on(0, job(0, &reply, None)).expect("submits");
+        full.submit_on(1, job(1, &reply, None)).expect("submits");
+        drop(reply);
+        let started = Instant::now();
+        let got = collect(&done, 2, &[&region, &full]);
+        // Its thread never returns: never joined, whatever happened.
+        std::mem::forget(full);
+        let err = got.err().expect("the watchdog fires").to_string();
+        assert!(started.elapsed() < Duration::from_secs(2), "{err}");
+        assert!(
+            err.contains("full is stuck: ctx 0 has run one pass"),
+            "{err}"
+        );
+    }
+
+    /// Set when dropped: stands for a decoded frame.
+    struct Frame(Arc<AtomicBool>);
+
+    impl Drop for Frame {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
+        }
+    }
+
+    /// A submitter that gives up (its sample failed) drops its own hold and
+    /// cancels its queued passes: their frame goes with them, unblitted;
+    /// a frame whose pass is running lives until that pass ends, and is
+    /// gone before its answer arrives.
+    #[test]
+    fn a_pass_never_outlives_its_frame() {
+        let (gate_tx, gate_rx) = channel();
+        let gate = Mutex::new(Some(gate_rx));
+        let open: Opener = Arc::new(move |_, _, _: &dyn Fn(&str)| {
+            let gate = gate.lock().unwrap_or_else(|e| e.into_inner()).take();
+            Ok(Box::new(Slow { ms: None, gate }) as Box<dyn Context>)
+        });
+        let pool = Pool::spawn("gated", &[0], Duration::from_secs(5), false, open).expect("opens");
+        let (running, queued) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (reply, done) = channel();
+        let hold = |f: &Arc<AtomicBool>| -> Keep { Arc::new(Frame(Arc::clone(f))) };
+        // Camera 0's pass runs (blocked on the gate); camera 1's queues.
+        pool.submit_on(0, job(0, &reply, Some(hold(&running))))
+            .expect("submits");
+        while lock(&pool.shared).stats[0].running_since.is_none() {
+            std::thread::yield_now();
+        }
+        pool.submit_on(1, job(1, &reply, Some(hold(&queued))))
+            .expect("submits");
+        // Both cameras give up: only their passes hold the frames now.
+        assert_eq!(pool.cancel(1), 1);
+        assert!(queued.load(Relaxed), "a cancelled pass releases its frame");
+        assert_eq!(pool.cancel(0), 0, "a running pass is not cancelled");
+        assert!(
+            !running.load(Relaxed),
+            "the running pass still holds its frame"
+        );
+        gate_tx.send(()).expect("gate");
+        let d = done
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the running pass answers");
+        assert_eq!(d.index, 0);
+        assert!(running.load(Relaxed), "released before the answer");
+        drop(reply);
+        assert!(
+            done.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the cancelled pass never ran"
+        );
+        assert_eq!(lock(&pool.shared).outstanding, 0);
     }
 
     #[test]

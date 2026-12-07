@@ -18,6 +18,7 @@ use std::fs::File;
 use std::io::{BufWriter, Read as _, Write as _};
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,7 +28,7 @@ use serde_json::{json, Map, Value};
 use crate::annexb::{seek, split, Splitter};
 use crate::board::dma::{DmaBuf, DmaHeap};
 use crate::board::mpp::{Frame, Geometry, MppDecoder, Put};
-use crate::card::{collect, letterbox_crop, region_crop, Job, Pool};
+use crate::card::{collect, letterbox_crop, region_crop, Job, Keep, Pool};
 use crate::geometry::{percentile, round_to};
 use crate::motion::size_for;
 use crate::pipeline::{Mapping, Pipeline};
@@ -419,12 +420,11 @@ impl<'a> State<'a> {
         if let Some(at) = due {
             thread::sleep(at.saturating_duration_since(Instant::now()));
         }
-        let mut rec = self.process(&frame, t, i, decode)?;
+        let mut rec = self.process(frame, t, i, decode)?;
         if let Some(at) = due {
             let ms = self.pacer.done(at);
             rec["latency_ms"] = round_to(ms, 3).into();
         }
-        drop(frame);
         self.record(rec)?;
         Ok(())
     }
@@ -439,7 +439,15 @@ impl<'a> State<'a> {
         Ok(())
     }
 
-    fn process(&mut self, frame: &Frame, t: f64, i: u64, decode: f64) -> Result<Value> {
+    /// One sample through the pipeline. Its passes hold `frame` (`Keep`):
+    /// it is released when this returns and the last pass that blits from it
+    /// has gone, whichever is later, so no queued or running pass can outlive
+    /// the picture it crops, even when this returns early with an error.
+    fn process(&mut self, frame: Frame, t: f64, i: u64, decode: f64) -> Result<Value> {
+        let held = Arc::new(Mutex::new(frame));
+        let keep: Keep = held.clone();
+        let guard = held.lock().unwrap_or_else(|e| e.into_inner());
+        let frame: &Frame = &guard;
         let cpu_before = self.cpu();
         let p = picture(frame)?;
         let g = frame.geometry();
@@ -486,16 +494,31 @@ impl<'a> State<'a> {
         let full_pool = self.full.unwrap_or(self.region);
         let full_map = plan.full.map(|_| letterbox_crop(w, h, full_pool.side));
         let lane = self.cam.as_ref().map_or(0, |c| c.index);
+        let pools: Vec<&Pool> = [Some(self.region), self.full]
+            .into_iter()
+            .flatten()
+            .collect();
+        // Giving up on this sample's answers: its passes still queued go
+        // (those running keep the frame through `keep` until they end).
+        let cancel = |e: anyhow::Error| {
+            for p in &pools {
+                p.cancel(lane);
+            }
+            e
+        };
         if let Some((crop, _)) = full_map {
-            full_pool.submit_on(
-                lane,
-                Job {
-                    index: 0,
-                    picture: p,
-                    crop,
-                    reply: reply.clone(),
-                },
-            )?;
+            full_pool
+                .submit_on(
+                    lane,
+                    Job {
+                        index: 0,
+                        picture: p,
+                        crop,
+                        reply: reply.clone(),
+                        keep: Some(keep.clone()),
+                    },
+                )
+                .map_err(cancel)?;
         }
         let maps: Vec<Mapping> = plan
             .regions
@@ -508,21 +531,20 @@ impl<'a> State<'a> {
                     picture: p,
                     crop,
                     reply: reply.clone(),
+                    keep: Some(keep.clone()),
                 };
                 self.region.submit_on(lane, job).map(|()| m)
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<_>>()
+            .map_err(cancel)?;
+        drop(keep);
         drop(reply);
         let mut rows = vec![None; maps.len() + 1];
         let (mut crop_ms, mut card_ms, mut head_ms, mut pass_cpu, mut wait_ms) =
             (0.0, 0.0, 0.0, 0.0, 0.0);
         let n = maps.len() + usize::from(full_map.is_some());
-        let pools: Vec<&Pool> = [Some(self.region), self.full]
-            .into_iter()
-            .flatten()
-            .collect();
         let mut failed = None;
-        for d in collect(&done, n, &pools)? {
+        for d in collect(&done, n, &pools).map_err(cancel)? {
             crop_ms += d.blit_ms;
             card_ms += d.run_ms;
             head_ms += d.decode_ms;
@@ -940,8 +962,7 @@ fn live(s: &mut State, dec: &mut MppDecoder) -> Result<End> {
             };
             last_proc = Some(Instant::now());
             let decode = s.last.elapsed().as_secs_f64() * 1e3;
-            let rec = s.process(&frame, s.started.elapsed().as_secs_f64(), i, decode)?;
-            drop(frame);
+            let rec = s.process(frame, s.started.elapsed().as_secs_f64(), i, decode)?;
             s.record(rec)?;
         }
     };
